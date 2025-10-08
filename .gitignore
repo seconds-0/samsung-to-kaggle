@@ -62,3 +62,8 @@ logs/
 
 # Kaggle
 kaggle.json
+
+# Environment variables / Secrets
+.env
+.env.*
+!.env.example
