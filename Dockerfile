@@ -1,44 +1,67 @@
-# Use CUDA 12.1 base (matches existing inline script)
-# Alternative: nvidia/cuda:12.8.1-cudnn-devel-ubuntu22.04 (CUDA 12.8)
-FROM pytorch/pytorch:2.4.0-cuda12.1-cudnn9-devel
+###########
+# Builder #
+###########
+FROM pytorch/pytorch:2.4.0-cuda12.1-cudnn9-devel AS builder
 
-# Layer 1: System packages (slow to change)
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive \
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-    git \
-    build-essential \
-    libssl-dev \
-    tmux \
-    ripgrep \
-    curl \
-    ca-certificates \
+      build-essential \
+      curl \
+      ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace/trm
 
-# Layer 2: Install uv (Python package manager)
-RUN curl -LsSf https://astral.sh/uv/install.sh | sh && \
-    mv ~/.local/bin/uv /usr/local/bin/uv
+# Preinstall build tooling and refresh pip
+RUN python -m pip install -U pip wheel setuptools
 
-# Layer 3: Application code and Python dependencies
-# Copy repository and install project with dependencies in editable mode
-COPY . .
-ENV UV_LINK_MODE=copy
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --system -e .
+# Copy only files needed to compute dependency graph first (better cache)
+COPY pyproject.toml README.md requirements.runtime.txt ./
 
-# Attempt to build adam-atan2 with H200/H100 arch (SM90)
-# Fallback to Adam if build fails (already handled in code)
+# Pre-build third-party wheels (excluding torch/torchvision/torchaudio)
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip wheel --wheel-dir=/wheels -r requirements.runtime.txt
+
+# Copy source to build our wheel (pure python)
+COPY trm_repo trm_repo
+COPY kaggle_trm_code kaggle_trm_code
+
+# Build a wheel for the project itself
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip wheel --wheel-dir=/wheels .
+
+# Attempt to build adam-atan2 against CUDA toolchain; ignore if it fails
 ENV TORCH_CUDA_ARCH_LIST="9.0"
 ENV FORCE_CUDA=1
 RUN --mount=type=cache,target=/root/.cache/pip \
-    uv pip install --system --no-cache-dir --no-build-isolation adam-atan2 || \
-    echo "adam-atan2 build failed, will use fallback Adam optimizer"
+    (pip wheel --wheel-dir=/wheels --no-build-isolation adam-atan2 || \
+     echo "adam-atan2 build failed; runtime will fall back to Adam")
 
-# Set environment defaults
-ENV PYTHONUNBUFFERED=1
-ENV WANDB_MODE=disabled
-ENV WANDB_DISABLED=true
+############
+# Runtime  #
+############
+FROM pytorch/pytorch:2.4.0-cuda12.1-cudnn9-runtime AS runtime
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    WANDB_MODE=disabled \
+    WANDB_DISABLED=true
+
+WORKDIR /workspace/trm
+
+# Install only prebuilt wheels from builder (keeps image small)
+COPY --from=builder /wheels /wheels
+COPY requirements.runtime.txt ./
+RUN pip install --no-index --find-links=/wheels -r requirements.runtime.txt && \
+    pip install --no-index --find-links=/wheels trm-arc2-kaggle || \
+    pip install --no-index --find-links=/wheels /wheels/trm_arc2_kaggle-*.whl && \
+    (pip install --no-index --find-links=/wheels adam-atan2 || true) && \
+    rm -rf /wheels
+
+# Provide source tree for direct script invocation paths used by jobs
+COPY trm_repo trm_repo
+COPY kaggle_trm_code kaggle_trm_code
 
 # Default command (overridden by Job YAML)
 CMD ["bash"]
