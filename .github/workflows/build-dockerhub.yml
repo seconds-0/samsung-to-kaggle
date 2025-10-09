@@ -13,7 +13,7 @@ on:
 
 env:
   REGISTRY: docker.io
-  IMAGE_NAME: domusmagna/trm-arc2-kaggle
+  IMAGE_NAME: alexthuth/trm-arc2
 
 jobs:
   build:
