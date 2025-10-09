@@ -76,7 +76,9 @@ spec:
             echo "=== Clone TRM and build dataset ==="
             mkdir -p /workspace
             cd /workspace
-            git clone --depth 1 https://github.com/seconds-0/samsung-to-kaggle.git trm || echo "Repo exists"
+            # Robust clone (force re-clone if previous path is incomplete)
+            rm -rf trm
+            git clone --depth 1 https://github.com/seconds-0/samsung-to-kaggle.git trm
             cd trm/trm_repo
             python -c "import torch; print('Torch version:', torch.__version__)"
 
@@ -191,7 +193,9 @@ spec:
             echo "=== Clone TRM and build dataset ==="
             mkdir -p /workspace
             cd /workspace
-            git clone --depth 1 https://github.com/seconds-0/samsung-to-kaggle.git trm || echo "Repo exists"
+            # Robust clone (force re-clone if previous path is incomplete)
+            rm -rf trm
+            git clone --depth 1 https://github.com/seconds-0/samsung-to-kaggle.git trm
             cd trm/trm_repo
             python -c "import torch; print('Torch version:', torch.__version__)"
 
