@@ -26,6 +26,7 @@ POD_CONFIG = {
         "country": "US",
         "security": "secure_cloud",
         "diskSize": 5000,  # 5TB default
+        "maxPrice": 10.0,  # Max price per hour (allow up to $10/hr)
         "autoRestart": False,
     },
     "provider": {

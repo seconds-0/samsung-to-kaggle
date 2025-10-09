@@ -1,0 +1,90 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: test-nccl-8gpu
+  namespace: default
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: nccl-test
+        image: pytorch/pytorch:2.4.0-cuda12.1-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+          - |
+            set -e
+
+            echo "=== 8-GPU NCCL Test ==="
+            echo "Date: $(date)"
+            echo ""
+
+            echo "=== GPU Detection ==="
+            nvidia-smi --list-gpus
+            echo "GPU count: $(nvidia-smi --list-gpus | wc -l)"
+            echo ""
+
+            echo "=== NCCL Environment ==="
+            export NCCL_DEBUG=INFO
+            export NCCL_DEBUG_SUBSYS=ALL
+            echo "NCCL_DEBUG=$NCCL_DEBUG"
+            echo "NCCL_DEBUG_SUBSYS=$NCCL_DEBUG_SUBSYS"
+            echo ""
+
+            echo "=== Installing torch distributed test script ==="
+            cat > /tmp/test_dist.py << 'EOF'
+            import torch
+            import torch.distributed as dist
+            import os
+
+            def test_distributed():
+                # Initialize process group
+                dist.init_process_group(backend='nccl')
+
+                rank = dist.get_rank()
+                world_size = dist.get_world_size()
+                device = torch.device(f'cuda:{rank}')
+
+                print(f"[Rank {rank}/{world_size}] Initialized on {torch.cuda.get_device_name(device)}")
+                print(f"[Rank {rank}/{world_size}] CUDA available: {torch.cuda.is_available()}")
+                print(f"[Rank {rank}/{world_size}] Device: {device}")
+
+                # Test all-reduce
+                tensor = torch.ones(1000, 1000).to(device) * rank
+                print(f"[Rank {rank}] Before all-reduce: tensor[0,0] = {tensor[0,0].item()}")
+
+                dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+                expected = sum(range(world_size)) * 1000 * 1000
+                actual = tensor.sum().item()
+
+                print(f"[Rank {rank}] After all-reduce: tensor.sum() = {actual:.0f}")
+                print(f"[Rank {rank}] Expected: {expected:.0f}")
+
+                if abs(actual - expected) < 1e-3:
+                    print(f"[Rank {rank}] ✅ All-reduce test PASSED!")
+                else:
+                    print(f"[Rank {rank}] ❌ All-reduce test FAILED!")
+                    print(f"[Rank {rank}] Difference: {abs(actual - expected)}")
+
+                dist.destroy_process_group()
+
+            if __name__ == '__main__':
+                test_distributed()
+            EOF
+
+            echo "=== Running torchrun with 8 GPUs ==="
+            torchrun --nproc-per-node 8 --rdzv_backend=c10d --rdzv_endpoint=localhost:0 /tmp/test_dist.py
+
+            echo ""
+            echo "=== NCCL Test Complete! ==="
+        resources:
+          requests:
+            nvidia.com/gpu: 8
+            cpu: "32"
+            memory: 256Gi
+          limits:
+            nvidia.com/gpu: 8
+            cpu: "32"
+            memory: 256Gi

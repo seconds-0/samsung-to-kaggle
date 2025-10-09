@@ -1,0 +1,26 @@
+# CoreWeave Persistent Volume Claim (PVC) for TRM Training
+# Purpose: Persist checkpoints, datasets, and logs beyond job lifecycle
+# Usage: kubectl apply -f jobs/trm-pvc.yaml
+#
+# Apply this ONCE before running long training jobs.
+# Then mount in your Job YAML by uncommenting the volumes/volumeMounts sections.
+#
+# Check PVC status: kubectl get pvc
+# Describe PVC: kubectl describe pvc trm-workspace-pvc
+
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: trm-workspace-pvc
+spec:
+  accessModes:
+    - ReadWriteOnce   # Single node access (sufficient for single-node training)
+  resources:
+    requests:
+      storage: 200Gi  # Adjust based on checkpoint size (recommend 200-500GB for full runs)
+  # Optional: Specify storage class for performance tier
+  # storageClassName: your-storage-class-name
+  # Common CoreWeave storage classes:
+  # - ceph-ssd (faster, more expensive)
+  # - ceph-hdd (slower, cheaper)
+  # Omit to use cluster default

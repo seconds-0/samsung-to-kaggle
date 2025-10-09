@@ -1,0 +1,43 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: test-gpu-basic
+  namespace: default
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 600  # Auto-cleanup after 10 minutes
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: gpu-test
+        image: nvidia/cuda:12.1.0-base-ubuntu22.04
+        command: ["bash", "-c"]
+        args:
+          - |
+            echo "=== GPU Detection Test ==="
+            echo "Date: $(date)"
+            echo ""
+
+            echo "=== nvidia-smi output ==="
+            nvidia-smi
+
+            echo ""
+            echo "=== GPU count ==="
+            nvidia-smi --list-gpus | wc -l
+
+            echo ""
+            echo "=== GPU details ==="
+            nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+
+            echo ""
+            echo "✅ GPU test complete!"
+        resources:
+          requests:
+            nvidia.com/gpu: 1
+            cpu: "2"
+            memory: 4Gi
+          limits:
+            nvidia.com/gpu: 1
+            cpu: "2"
+            memory: 4Gi

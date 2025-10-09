@@ -67,3 +67,8 @@ kaggle.json
 .env
 .env.*
 !.env.example
+.secrets/
+.kube-config
+
+# Training artifacts
+trm_repo/checkpoints/

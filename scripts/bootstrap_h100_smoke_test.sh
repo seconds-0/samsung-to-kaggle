@@ -44,10 +44,17 @@ export TORCH_CUDA_ARCH_LIST="9.0"  # H100 SM90
 export FORCE_CUDA=1
 pip install --no-cache-dir --no-build-isolation adam-atan2 || echo "WARNING: adam-atan2 install failed, will fallback to Adam"
 
-# Install Weights & Biases
-echo "=== Installing Weights & Biases ==="
-pip install wandb
-wandb login 140743f34f674639e4930313501dfd0c21556d89
+# Install Weights & Biases (optional). Default: disabled; enable only if needed.
+echo "=== Installing Weights & Biases (optional) ==="
+pip install -q wandb || true
+if [ -n "${WANDB_API_KEY:-}" ]; then
+  echo "Using provided WANDB_API_KEY to login"
+  wandb login "$WANDB_API_KEY" || true
+else
+  echo "WANDB_DISABLED=true (no login). Set WANDB_API_KEY to enable logging."
+  export WANDB_MODE=disabled
+  export WANDB_DISABLED=true
+fi
 
 # Build ARC-AGI-2 dataset
 echo "=== Building ARC-AGI-2 dataset ==="

@@ -7,7 +7,15 @@ set -euo pipefail
 
 # Configuration
 WORKSPACE="/workspace/trm/trm_repo"
-DATA_PATH="/workspace/data/arc2concept-aug-1000"
+# Prefer tiny smoke dataset if present; fallback to full
+DATA_PATH="${DATA_PATH:-}"
+if [ -z "$DATA_PATH" ]; then
+  if [ -d "/workspace/data/arc2concept-aug-100" ]; then
+    DATA_PATH="/workspace/data/arc2concept-aug-100"
+  else
+    DATA_PATH="/workspace/data/arc2concept-aug-1000"
+  fi
+fi
 CHECKPOINT_PATH="/workspace/checkpoints/smoke_test"
 RUN_NAME="smoke_test_h100_30min_$(date +%Y%m%d_%H%M%S)"
 WANDB_PROJECT="trm-arc2-smoke-test"
@@ -46,6 +54,10 @@ cd "$WORKSPACE"
 # Set up environment
 export WANDB_PROJECT="$WANDB_PROJECT"
 export WANDB_NAME="$RUN_NAME"
+export HYDRA_FULL_ERROR=1
+export PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS=1
+export NCCL_ASYNC_ERROR_HANDLING=1
 if [ -n "$WANDB_ENTITY" ]; then
     export WANDB_ENTITY="$WANDB_ENTITY"
 fi

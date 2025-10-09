@@ -1,0 +1,54 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: trm-smoke-1gpu-docker
+  namespace: default
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: trm-trainer
+        image: ghcr.io/seconds-0/trm-train:latest
+        imagePullPolicy: IfNotPresent
+        command: ["bash", "-lc"]
+        args:
+          - |
+            set -e
+            echo "=== TRM Single-GPU Smoke (prebuilt image) ==="
+            nvidia-smi --query-gpu=name,memory.total --format=csv || true
+
+            echo "=== Build small dataset ==="
+            python -m trm_repo.dataset.build_arc_dataset \
+              --input-file-prefix trm_repo/kaggle/combined/arc-agi \
+              --output-dir /workspace/data/arc2-smoke \
+              --subsets training2 evaluation2 concept \
+              --test-set-name evaluation2
+
+            FILES=$(find /workspace/data/arc2-smoke -name dataset.json | wc -l)
+            echo "dataset.json files: $FILES (expect 2)"; test "$FILES" = 2
+
+            echo "=== Run 1-GPU smoke (<=5 min) ==="
+            export WANDB_DISABLED=true
+            export DISABLE_COMPILE=1
+            torchrun --nproc-per-node=1 --rdzv_backend=c10d --rdzv_endpoint=localhost:0 trm_repo/pretrain.py \
+              arch=trm \
+              data_paths='[/workspace/data/arc2-smoke]' \
+              epochs=1 eval_interval=1 \
+              arch.hidden_size=64 arch.num_heads=4 \
+              arch.L_layers=1 arch.H_cycles=1 arch.L_cycles=1 \
+              arch.puzzle_emb_ndim=0 arch.puzzle_emb_len=0 arch.forward_dtype=float32 \
+              +run_name=smoke_1gpu_prebuilt
+        resources:
+          requests:
+            nvidia.com/gpu: 1
+            cpu: "8"
+            memory: 32Gi
+          limits:
+            nvidia.com/gpu: 1
+            cpu: "8"
+            memory: 32Gi
+

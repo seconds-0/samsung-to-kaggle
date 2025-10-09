@@ -1,0 +1,94 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: trm-smoke-test
+  namespace: default
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600  # 1 hour max runtime
+  ttlSecondsAfterFinished: 3600  # Keep for 1 hour after completion
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: trm-trainer
+        image: pytorch/pytorch:2.4.0-cuda12.1-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+          - |
+            set -e
+
+            echo "=== TRM Smoke Test Started ==="
+            echo "Date: $(date)"
+            echo ""
+
+            # Install system dependencies
+            echo "=== Installing dependencies ==="
+            apt-get update && apt-get install -y git build-essential
+
+            # Install Python packages
+            pip install --upgrade pip wheel 'setuptools<70.0.0'
+            pip install einops tqdm coolname pydantic argdantic 'omegaconf>=2.3.0' 'hydra-core>=1.3.0' packaging numba triton
+            pip install --pre torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
+
+            # Optional: adam-atan2 (will fall back to Adam if fails)
+            export TORCH_CUDA_ARCH_LIST=9.0
+            export FORCE_CUDA=1
+            pip install --no-cache-dir --no-build-isolation adam-atan2 || echo "WARNING: adam-atan2 failed, using Adam"
+
+            # Install wandb
+            pip install wandb
+            wandb login $WANDB_API_KEY
+
+            echo ""
+            echo "=== Cloning TRM repo ==="
+            mkdir -p /workspace
+            cd /workspace
+            git clone --depth 1 https://github.com/seconds-0/samsung-to-kaggle.git trm || echo "Using existing repo"
+            cd trm/trm_repo
+
+            echo ""
+            echo "=== Building dataset ==="
+            python -m dataset.build_arc_dataset \
+              --input-file-prefix kaggle/combined/arc-agi \
+              --output-dir /workspace/data/arc2-smoke \
+              --subsets training2 evaluation2 concept \
+              --test-set-name evaluation2
+
+            echo ""
+            echo "=== Verifying dataset ==="
+            find /workspace/data/arc2-smoke -name 'dataset.json' | wc -l
+            ls -lh /workspace/data/arc2-smoke/
+
+            echo ""
+            echo "=== Starting training (30 min) ==="
+            export WANDB_PROJECT=trm-arc2-smoke-coreweave
+
+            cd /workspace/trm
+            torchrun --nproc-per-node 4 --rdzv_backend=c10d --rdzv_endpoint=localhost:0 trm_repo/pretrain.py \
+              arch=trm \
+              data_paths='[/workspace/data/arc2-smoke]' \
+              arch.L_layers=2 arch.H_cycles=3 arch.L_cycles=6 \
+              global_batch_size=768 \
+              +run_name=coreweave_smoke_$(date +%Y%m%d_%H%M) \
+              ema=True \
+              +checkpoint_path=/workspace/checkpoints/smoke
+
+            echo ""
+            echo "=== Smoke test complete! ==="
+            ls -lh /workspace/checkpoints/smoke/
+        env:
+          - name: WANDB_API_KEY
+            valueFrom:
+              secretKeyRef:
+                name: wandb-api-key
+                key: token
+        resources:
+          requests:
+            nvidia.com/gpu: 4
+            cpu: "32"
+            memory: 256Gi
+          limits:
+            nvidia.com/gpu: 4
+            cpu: "32"
+            memory: 256Gi

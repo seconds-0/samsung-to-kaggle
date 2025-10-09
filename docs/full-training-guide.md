@@ -8,10 +8,11 @@ This guide covers end‑to‑end training of Tiny Recursive Models (TRM) for ARC
 
 ## 1) Hardware & Pricing
 
-Recommended GPU: 4×H100 (80GB). Alternatives: 4×A100‑80G, 4×L40S (48GB).
+Recommended GPU: 4×H100 (80GB). If available, 4×H200 (141GB) offers larger memory headroom (same Hopper SM90 arch) which helps with bigger batches and fewer grad‑accum steps. Alternatives: 4×A100‑80G, 4×L40S (48GB).
 
 Typical price ranges (subject to market):
 - H100: $1.5–$3.5/GPU‑hr
+- H200: provider‑dependent; typically similar to H100 with a modest premium. Check CoreWeave’s pricing portal and plan +10–25% vs H100 unless you have negotiated rates.
 - A100‑80G: $1.0–$2.5/GPU‑hr
 - L40S: $0.4–$1.2/GPU‑hr
 
@@ -56,6 +57,15 @@ Typical price ranges (subject to market):
 Use a devel image with CUDA toolkit + nvcc (needed to build `adam-atan2`):
 - Recommended: `pytorch/pytorch:2.4.0-cuda12.1-cudnn9-devel`
 - Alternative: `pytorch/pytorch:2.5.0-cuda12.4-cudnn9-devel` (ensure matching Torch CUDA wheels)
+
+Compatibility notes:
+- Vendor code updated: All `nn.Buffer(...)` usage replaced with `register_buffer(...)` for broad PyTorch compatibility.
+- No runtime hotpatching required — jobs pin an upstream TRM commit for reproducibility.
+
+Notes for H200 (Hopper, SM90):
+- Compute capability is SM90 (same as H100). Use `TORCH_CUDA_ARCH_LIST=9.0`.
+- Larger VRAM (up to 141GB SXM) allows increasing `global_batch_size` and/or per‑GPU microbatch to reduce gradient accumulation.
+- Performance is generally similar to H100 with higher memory bandwidth; expect slight throughput gains but plan schedules assuming H100‑like speeds.
 
 ---
 
@@ -109,22 +119,305 @@ export WANDB_DISABLED=true
 
 ---
 
+## 3b) CoreWeave (Kubernetes) Quickstart — H200 Pods
+
+CoreWeave provides GPUs via Kubernetes. Below is a single‑node Job example requesting 4 GPUs on an H200 node. Replace the node selector with the exact label in your cluster.
+
+Discover GPU labels (one‑time):
+```bash
+kubectl get nodes --show-labels | rg -i 'h200|gpu|product'
+# Look for a label key/value you can select on, e.g.:
+#  - nvidia.com/gpu.product=NVIDIA-H200-SXM5-141GB
+#  - or a CoreWeave‑specific selector (consult your CW org’s cluster docs)
+```
+
+Example Job (single node, 4×GPU) — pin TRM commit, no hotpatching:
+```yaml
+# cw-trm-h200-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: trm-arc2-h200
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-H200-SXM5-141GB   # <- replace if different in your cluster
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.4.0-cuda12.1-cudnn9-devel
+        command: ["bash","-lc"]
+        args:
+          - |
+            set -euo pipefail
+            apt-get update && apt-get install -y git tmux build-essential libssl-dev ripgrep
+            python3 -m pip install --upgrade pip wheel setuptools
+            mkdir -p /workspace && cd /workspace
+            git clone https://github.com/your-org-or-local/samsung-to-kaggle.git trm
+            cd /workspace/trm
+            # Pin upstream TinyRecursiveModels (if cloning upstream in the job)
+            # TRM_COMMIT=<sha>
+            # git -C /workspace/trm/trm_repo fetch --depth 1 origin "$TRM_COMMIT" || true
+            # git -C /workspace/trm/trm_repo checkout "$TRM_COMMIT" || true
+            pip install einops tqdm coolname pydantic argdantic omegaconf hydra-core packaging numba triton
+            pip install --pre --upgrade torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
+            export TORCH_CUDA_ARCH_LIST=9.0
+            export FORCE_CUDA=1
+            pip install --no-cache-dir --no-build-isolation adam-atan2 || true
+            export WANDB_MODE=disabled
+            export WANDB_DISABLED=true
+            cd /workspace/trm/trm_repo
+            python -m dataset.build_arc_dataset \
+              --input-file-prefix kaggle/combined/arc-agi \
+              --output-dir /workspace/data/arc2concept-aug-1000 \
+              --subsets training2 evaluation2 concept \
+              --test-set-name evaluation2
+            # Verify dataset (TRM creates only 2 splits: train and test)
+            test "$(find /workspace/data/arc2concept-aug-1000/ -name dataset.json | wc -l)" = 2
+            # Launch training on 4 GPUs (single node)
+            DISABLE_COMPILE=1 \
+            torchrun --nproc-per-node 4 --rdzv_backend=c10d --rdzv_endpoint=localhost:0 pretrain.py \
+              arch=trm data_paths="[/workspace/data/arc2concept-aug-1000]" \
+              arch.L_layers=2 arch.H_cycles=3 arch.L_cycles=4 \
+              +run_name=pretrain_att_arc2concept ema=True \
+              +checkpoint_path=/workspace/checkpoints/trm_arc2_run1
+        resources:
+          limits:
+            nvidia.com/gpu: 4
+            cpu: "16"
+            memory: 128Gi
+```
+
+Apply and follow logs:
+```bash
+kubectl apply -f cw-trm-h200-job.yaml
+kubectl logs -f job/trm-arc2-h200
+```
+
+Multi‑node on CoreWeave: use a headless Service or Pod IPs for rendezvous, set `--nnodes`, `--nproc-per-node`, and environment for `MASTER_ADDR`, `MASTER_PORT`, `NODE_RANK`, `WORLD_SIZE`. For TRM, single‑node 4×H200 is sufficient; prefer single node unless you specifically need >4 GPUs.
+
+Storage:
+- Smoke tests: do NOT use a PVC. Use the ephemeral Job as shown; it is simpler and sufficient to validate the pipeline. If you need to download artifacts once, add a short sleep at the end and copy while the pod is still running (see Retrieve artifacts below).
+- Long runs: create and mount a PersistentVolumeClaim (PVC) so checkpoints and `submission.json` persist after the Job completes or across restarts.
+
+PVC example (apply once):
+```yaml
+# pvc-trm.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: trm-workspace-pvc
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 200Gi
+  # storageClassName: <your-storage-class>  # optional; use your default if omitted
+```
+
+Mount in your long‑run Job:
+```yaml
+      containers:
+      - name: trainer
+        volumeMounts:
+        - name: trm-workspace
+          mountPath: /workspace
+      volumes:
+      - name: trm-workspace
+        persistentVolumeClaim:
+          claimName: trm-workspace-pvc
+```
+
+Retrieve artifacts:
+```bash
+# For ephemeral smoke Job (no PVC): hold container for 5 minutes at end of script
+#   echo 'sleep 300' >> end of Job's args script, then:
+POD=$(kubectl get pod -l job-name=trm-arc2-h200-smoke -o jsonpath='{.items[0].metadata.name}')
+kubectl cp "$POD":/workspace/checkpoints/smoke_h200 ./cw_artifacts/smoke_h200
+
+# For long‑run Job with PVC: start a short helper pod mounting the same PVC and cp from there,
+# or reuse another Job/Pod later — data persists on the PVC.
+```
+
+Networking/NCCL: for single‑node, defaults are fine. For multi‑node, follow CoreWeave’s NCCL guidance; at minimum set `NCCL_DEBUG=INFO` and verify IB fabric in your pod spec.
+
+Budgeting on CoreWeave: check the “Instance Pricing” page in the CW docs portal for live rates. As a rule of thumb, budget similarly to H100 with +10–25% headroom unless you have contracted pricing.
+
+---
+
+## 3c) Docker Workflow (Pre-Built Images)
+
+As an alternative to inline setup scripts in Kubernetes Jobs, you can use pre-built Docker images. This dramatically reduces startup time (~1-2 min vs ~10-15 min) and ensures consistency across runs.
+
+### Benefits of Docker Approach
+
+- ✅ **Faster startup:** ~1-2 minutes (vs ~10-15 min for inline scripts)
+- ✅ **Reproducible:** Same image works locally, on RunPod, and on CoreWeave
+- ✅ **Cacheable:** Build once, run many times
+- ✅ **Testable:** Validate environment locally before GPU runs
+
+### Complete Docker Validation Workflow
+
+See `docs/docker-workflow-guide.md` for the complete validation plan. Summary:
+
+**1. Local Validation (Required, ~10-15 min)**
+```bash
+# Build for CoreWeave's linux/amd64 architecture
+docker buildx build --platform linux/amd64 -t alexthuth/trm-arc2:v1 --load .
+
+# Test Python environment
+docker run --rm alexthuth/trm-arc2:v1 python -c "import torch, hydra, einops; print('✅ OK')"
+
+# Test Hydra config parsing
+docker run --rm alexthuth/trm-arc2:v1 bash -c "
+  cd /workspace/trm && python trm_repo/pretrain.py --help | head -20
+"
+```
+
+**2. Push to Docker Hub**
+```bash
+# Build and push
+docker buildx build --platform linux/amd64 -t alexthuth/trm-arc2:v1 --push .
+
+# Verify
+docker manifest inspect alexthuth/trm-arc2:v1
+```
+
+**3. Use in CoreWeave Job**
+
+Instead of inline `apt-get` + `pip install`, use your image:
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: trm-arc2-h200-smoke-docker
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600  # 1 hour timeout
+  ttlSecondsAfterFinished: 3600  # Auto-cleanup after 1hr
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-H200-SXM5-141GB
+      containers:
+      - name: trainer
+        image: alexthuth/trm-arc2:v1  # <-- Your pre-built image
+        imagePullPolicy: Always
+        command: ["bash", "-c"]
+        args:
+          - |
+            set -euo pipefail
+            cd /workspace/trm/trm_repo
+
+            # Build dataset (already has all dependencies!)
+            python -m dataset.build_arc_dataset \
+              --input-file-prefix kaggle/combined/arc-agi \
+              --output-dir /workspace/data/arc2concept-aug-100 \
+              --subsets training2 evaluation2 concept \
+              --test-set-name evaluation2 \
+              --num-aug 100 \
+              --max-puzzles 100
+
+            # Verify (must be 2 files)
+            FILE_COUNT=$(find /workspace/data/arc2concept-aug-100/ -name dataset.json | wc -l)
+            if [ "$FILE_COUNT" != "2" ]; then
+              echo "❌ Dataset verification failed! Found $FILE_COUNT files, expected 2"
+              exit 1
+            fi
+            echo "✅ Dataset verified: 2 files (train, test)"
+
+            # Train
+            cd /workspace/trm
+            DISABLE_COMPILE=1 torchrun --nproc-per-node 4 --rdzv_backend=c10d --rdzv_endpoint=localhost:0 \
+              trm_repo/pretrain.py \
+              arch=trm data_paths="[/workspace/data/arc2concept-aug-100]" \
+              epochs=1 eval_interval=1 \
+              arch.L_layers=2 arch.H_cycles=3 arch.L_cycles=4 \
+              +run_name=smoke_h200_docker \
+              +checkpoint_path=/workspace/checkpoints/smoke_h200_docker
+        resources:
+          limits:
+            nvidia.com/gpu: 4
+            cpu: "16"
+            memory: 128Gi
+```
+
+See `jobs/trm-h200-smoke-docker.yaml` for the complete example.
+
+**Startup time comparison:**
+- Inline script: ~10-15 min (apt-get + pip installs every time)
+- Docker image: ~1-2 min (pull cached image, start immediately)
+
+**When to use Docker:**
+- Multiple smoke tests or training runs (amortize build time)
+- Debugging CoreWeave issues (iterate faster with cached image)
+- Production training (consistent environment, faster restarts)
+
+**When to use inline scripts:**
+- One-off experiments where build time > script time
+- Rapid prototyping with frequently changing dependencies
+
+---
+
 ## 4) Build ARC‑AGI‑2 Data
 
 Use the bundled JSONs (`trm_repo/kaggle/combined`) and produce a training dataset:
 
 ```bash
 cd /workspace/trm/trm_repo
-python -m dataset.build_arc_dataset \
+python3 -m dataset.build_arc_dataset \
   --input-file-prefix kaggle/combined/arc-agi \
   --output-dir /workspace/data/arc2concept-aug-1000 \
   --subsets training2 evaluation2 concept \
   --test-set-name evaluation2
 ```
 
+**Expected duration:** 10-15 minutes (observed: 11-12 min on 4×H100)
+**Memory usage:** ~15GB RAM peak (single-threaded Python process)
+**Output:** 2 subdirectories (train, test) each with `dataset.json` + puzzle arrays
+  - train/ contains: training2 + concept subsets
+  - test/ contains: evaluation2 subset
+  - Note: TRM does NOT create a validation split by default
+
+**CRITICAL - Verify completion before training:**
+```bash
+# Must return 2 (train, test) - TRM creates only 2 splits, no validation
+find /workspace/data/arc2concept-aug-1000/ -name 'dataset.json' | wc -l
+
+# Verify each split exists
+ls -lh /workspace/data/arc2concept-aug-1000/{train,test}/dataset.json
+
+# Check file sizes (should be >1MB each)
+du -h /workspace/data/arc2concept-aug-1000/*/dataset.json
+```
+
+**If verification fails** (only 1 file found or 0 files):
+```bash
+# Clean and rebuild
+sudo rm -rf /workspace/data/arc2concept-aug-1000
+sudo mkdir -p /workspace/data
+sudo chown -R ubuntu:ubuntu /workspace
+
+# Rebuild
+python3 -m dataset.build_arc_dataset \
+  --input-file-prefix kaggle/combined/arc-agi \
+  --output-dir /workspace/data/arc2concept-aug-1000 \
+  --subsets training2 evaluation2 concept \
+  --test-set-name evaluation2
+
+# Wait and re-verify
+sleep 60
+find /workspace/data/arc2concept-aug-1000/ -name 'dataset.json' | wc -l
+```
+
 Notes:
 - Do not mix ARC‑AGI‑1 eval with ARC‑AGI‑2 training.
-- Output directory will contain arrays + `dataset.json` per split.
+- Dataset builder can silently produce incomplete output - always verify!
+- If building fails repeatedly, consider reducing augmentations (see Section 16 Post-Mortem)
 
 ---
 
@@ -155,6 +448,168 @@ torchrun --nproc-per-node 4 --rdzv_backend=c10d --rdzv_endpoint=localhost:0 pret
 Tips:
 - If stable, try enabling `torch.compile` by removing `DISABLE_COMPILE=1` for extra performance.
 - If `adam-atan2` fails to build, the code falls back to Adam automatically (slight quality impact).
+
+### H200‑specific notes (applies to H100 as well)
+- Architecture flag remains `TORCH_CUDA_ARCH_LIST=9.0` (Hopper/SM90).
+- With 141GB VRAM per GPU, you can increase `global_batch_size` compared to H100‑80G. Start with +25–50% and monitor memory; prefer fewer grad‑accum steps rather than pushing per‑step memory to the edge.
+- Expected wall‑clock is similar to H100 for identical configs; gains mostly come from larger effective batch or reduced accumulation overhead.
+
+---
+
+## 5b) CUDA/NCCL Environment Reference
+
+- `TORCH_CUDA_ARCH_LIST`:
+  - H200/H100 (Hopper/SM90): `9.0`
+  - A100 (SM80): `8.0`
+  - L40S (Ada, SM89): `8.9`
+- `FORCE_CUDA=1`: set when building `adam-atan2` to ensure CUDA extension compiles.
+- `DISABLE_COMPILE=1`: start with Torch compile disabled; re‑enable once stable.
+- NCCL (single‑node): defaults are fine. For multi‑node, set `NCCL_DEBUG=INFO` and verify your provider’s fabric config (IB/NVLink). On CoreWeave, follow their multi‑node NCCL guidance if scaling beyond one node.
+- Helpful toggles for debugging/stability:
+  - `HYDRA_FULL_ERROR=1` and `PYTHONUNBUFFERED=1` for full tracebacks and unbuffered logs
+  - `NCCL_ASYNC_ERROR_HANDLING=1` for clearer distributed error surfacing
+  - `OMP_NUM_THREADS=1` to avoid CPU oversubscription
+  - `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` to reduce memory fragmentation
+
+---
+
+## 5c) Smoke Tests (Local & CoreWeave H200)
+
+Purpose: validate end‑to‑end setup (deps → dataset → training → eval → artifacts) before committing to a long run.
+
+### A) Local Smoke (CPU or 1 GPU)
+
+Build a tiny dataset to keep runtime short:
+```bash
+cd /workspace/trm/trm_repo
+python -m dataset.build_arc_dataset \
+  --input-file-prefix kaggle/combined/arc-agi \
+  --output-dir /workspace/data/arc2concept-aug-100 \
+  --subsets training2 evaluation2 concept \
+  --test-set-name evaluation2 \
+  --num-aug 100 \
+  --max-puzzles 100
+
+# Verify (must be 2 files - TRM creates only train and test, no validation)
+find /workspace/data/arc2concept-aug-100/ -name 'dataset.json' | wc -l
+ls -lh /workspace/data/arc2concept-aug-100/{train,test}/dataset.json
+```
+
+Run a minimal model for one epoch (CPU or single GPU):
+```bash
+cd /workspace/trm
+DISABLE_COMPILE=1 WANDB_MODE=disabled WANDB_DISABLED=true \
+  python trm_repo/pretrain.py \
+  arch=trm data_paths="[/workspace/data/arc2concept-aug-100]" \
+  epochs=1 eval_interval=1 \
+  arch.hidden_size=64 arch.num_heads=4 \
+  arch.L_layers=1 arch.H_cycles=1 arch.L_cycles=1 \
+  arch.puzzle_emb_ndim=0 arch.puzzle_emb_len=0 \
+  arch.forward_dtype=float32 \
+  evaluators='[{name: arc@ARC}]' \
+  +run_name=smoke_local \
+  +checkpoint_path=/workspace/checkpoints/smoke_local
+```
+
+Expected outputs:
+- Checkpoint directory with a step: `/workspace/checkpoints/smoke_local/step_*`
+- ARC evaluator artifact: `/workspace/checkpoints/smoke_local/evaluator_ARC_step_*/submission.json`
+
+Typical duration: 5–10 minutes on CPU; 2–5 minutes on a single modern GPU.
+
+### B) CoreWeave H200 Smoke (Kubernetes Job)
+
+Use a job mirroring production, but with a tiny dataset and a single epoch:
+```yaml
+# cw-trm-h200-smoke.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: trm-arc2-h200-smoke
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-H200-SXM5-141GB   # adjust for your cluster
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.4.0-cuda12.1-cudnn9-devel
+        command: ["bash","-lc"]
+        args:
+          - |
+            set -euo pipefail
+            apt-get update && apt-get install -y git tmux build-essential libssl-dev ripgrep
+            python3 -m pip install --upgrade pip wheel setuptools
+            mkdir -p /workspace && cd /workspace
+            git clone https://github.com/your-org-or-local/samsung-to-kaggle.git trm
+            cd /workspace/trm
+            pip install einops tqdm coolname pydantic argdantic omegaconf hydra-core packaging numba triton
+            pip install --pre --upgrade torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
+            export TORCH_CUDA_ARCH_LIST=9.0
+            export FORCE_CUDA=1
+            pip install --no-cache-dir --no-build-isolation adam-atan2 || true
+            export WANDB_MODE=disabled
+            export WANDB_DISABLED=true
+
+            cd /workspace/trm/trm_repo
+            python -m dataset.build_arc_dataset \
+              --input-file-prefix kaggle/combined/arc-agi \
+              --output-dir /workspace/data/arc2concept-aug-100 \
+              --subsets training2 evaluation2 concept \
+              --test-set-name evaluation2 \
+              --num-aug 100 \
+              --max-puzzles 100
+            test "$(find /workspace/data/arc2concept-aug-100/ -name dataset.json | wc -l)" = 2
+
+            # 4×GPU single node, 1 epoch with ARC evaluator
+            cd /workspace/trm
+            DISABLE_COMPILE=1 \
+            torchrun --nproc-per-node 4 --rdzv_backend=c10d --rdzv_endpoint=localhost:0 trm_repo/pretrain.py \
+              arch=trm data_paths="[/workspace/data/arc2concept-aug-100]" \
+              epochs=1 eval_interval=1 \
+              arch.L_layers=2 arch.H_cycles=3 arch.L_cycles=4 \
+              arch.forward_dtype=bfloat16 \
+              evaluators='[{name: arc@ARC}]' \
+              +run_name=smoke_h200 \
+              +checkpoint_path=/workspace/checkpoints/smoke_h200
+        resources:
+          limits:
+            nvidia.com/gpu: 4
+            cpu: "16"
+            memory: 128Gi
+```
+
+Run and verify:
+```bash
+kubectl apply -f cw-trm-h200-smoke.yaml
+kubectl logs -f job/trm-arc2-h200-smoke
+
+# After completion (Succeeded):
+kubectl exec -ti job/trm-arc2-h200-smoke -- ls -lh /workspace/checkpoints/smoke_h200
+kubectl exec -ti job/trm-arc2-h200-smoke -- find /workspace/checkpoints/smoke_h200 -name submission.json -maxdepth 2
+```
+
+Expected outputs (inside the pod):
+- `/workspace/checkpoints/smoke_h200/step_*`
+- `/workspace/checkpoints/smoke_h200/evaluator_ARC_step_*/submission.json`
+
+Typical duration: ~6–12 minutes end‑to‑end (2–3 min dataset, ~3–7 min train+eval).
+
+Storage guidance:
+- Smoke: keep it simple — no PVC. If you want to copy results, you can add a `sleep 300` at the end of the Job script and then:
+  ```bash
+  POD=$(kubectl get pod -l job-name=trm-arc2-h200-smoke -o jsonpath='{.items[0].metadata.name}')
+  kubectl cp "$POD":/workspace/checkpoints/smoke_h200 ./cw_artifacts/smoke_h200
+  ```
+- Long run: use a PVC (see CoreWeave Quickstart section for the `pvc-trm.yaml` and how to mount it) so checkpoints persist after completion.
+
+Smoke Test Pass Criteria:
+- Dataset verified (2 dataset.json files: train and test)
+- Training runs to completion (1 epoch) without NCCL/compile errors
+- Checkpoint directory exists with at least one `step_*`
+- ARC `submission.json` exists under the checkpoint path
 
 ---
 
@@ -220,11 +675,42 @@ Kernel: attach both datasets, enable GPU, disable internet, source competition `
 
 ## 10) Budgeting
 
-- Target runtime: ~3 days on 4×H100 for baseline config (per upstream README).
+### Smoke Test (Recommended First Step)
+
+**Purpose:** Verify configuration works before committing to expensive 3-day run.
+
+**Duration:** ~73 minutes (~1.2 hours)
+
+**Cost breakdown (at $7.56/hr for 4×H100):**
+| Phase | Duration | Cost |
+|-------|----------|------|
+| Provisioning | 5 min | $0.63 |
+| Environment setup | 15 min | $1.89 |
+| Dataset building + verification | 18 min | $2.27 |
+| Training (30 min smoke test) | 30 min | $3.78 |
+| Buffer/monitoring | 5 min | $0.63 |
+| **Total** | **~73 min** | **~$9.20** |
+
+**Budget:** Plan for **$10-12** to allow for retries if issues occur.
+
+### Full Training Run (3 Days)
+
+- Target runtime: ~3 days (72 hours) on 4×H100 for baseline config (per upstream README).
 - Rough cost ranges (query current offers before booking):
-  - H100: 4×$2.2/GPU‑hr × 72hr ≈ $630 (range $400–$1k)
-  - A100‑80G: 4×$1.6/GPU‑hr × 72hr ≈ $460
-  - L40S: 4×$0.8/GPU‑hr × 72hr ≈ $230 (may require longer training or tuning)
+  - **H100**: 4×$2.2/GPU‑hr × 72hr ≈ $630 (range $400–$1k)
+  - **H200**: similar to H100 with provider‑specific premium; plan H100 cost +10–25% unless you have negotiated pricing
+  - **A100‑80G**: 4×$1.6/GPU‑hr × 72hr ≈ $460 (range $300–$700)
+  - **L40S**: 4×$0.8/GPU‑hr × 72hr ≈ $230 (range $100–$350, may require longer training or tuning)
+
+**Recommendation:** ALWAYS run smoke test first. Do NOT attempt full 3-day run without successful smoke test completion.
+
+### Total Project Budget
+
+- Smoke test: $10-12
+- Full training: $400-1000 (H100)
+- Kaggle submission trials: $0 (free tier)
+- **Minimum total**: ~$410-1012 for H100 path
+- **Budget recommendation**: $500-1200 with contingency for retries
 
 ---
 
@@ -232,11 +718,24 @@ Kernel: attach both datasets, enable GPU, disable internet, source competition `
 
 Build data:
 ```bash
-python -m trm_repo.dataset.build_arc_dataset \
-  --input-file-prefix trm_repo/kaggle/combined/arc-agi \
+cd /workspace/trm/trm_repo
+python -m dataset.build_arc_dataset \
+  --input-file-prefix kaggle/combined/arc-agi \
   --output-dir /workspace/data/arc2concept-aug-1000 \
   --subsets training2 evaluation2 concept \
   --test-set-name evaluation2
+```
+
+Build tiny smoke dataset (fast):
+```bash
+cd /workspace/trm/trm_repo
+python -m dataset.build_arc_dataset \
+  --input-file-prefix kaggle/combined/arc-agi \
+  --output-dir /workspace/data/arc2concept-aug-100 \
+  --subsets training2 evaluation2 concept \
+  --test-set-name evaluation2 \
+  --num-aug 100 \
+  --max-puzzles 100
 ```
 
 Train (4×H100):
@@ -249,12 +748,38 @@ DISABLE_COMPILE=1 WANDB_MODE=disabled WANDB_DISABLED=true TORCH_CUDA_ARCH_LIST=9
   +checkpoint_path=/workspace/checkpoints/trm_arc2_run1
 ```
 
+Train (4×H200 on CoreWeave, single node — identical command):
+```bash
+DISABLE_COMPILE=1 WANDB_MODE=disabled WANDB_DISABLED=true TORCH_CUDA_ARCH_LIST=9.0 FORCE_CUDA=1 \
+  torchrun --nproc-per-node 4 --rdzv_backend=c10d --rdzv_endpoint=localhost:0 trm_repo/pretrain.py \
+  arch=trm data_paths="[/workspace/data/arc2concept-aug-1000]" \
+  arch.L_layers=2 arch.H_cycles=3 arch.L_cycles=4 \
+  +run_name=pretrain_att_arc2concept ema=True \
+  +checkpoint_path=/workspace/checkpoints/trm_arc2_run1
+# Consider increasing global_batch_size by ~25–50% on H200 if VRAM allows
+```
+
 Evaluate (ARC evaluator enabled):
 ```bash
 torchrun --nproc-per-node 4 --rdzv_backend=c10d --rdzv_endpoint=localhost:0 trm_repo/pretrain.py \
   arch=trm data_paths="[/workspace/data/arc2concept-aug-1000]" \
   evaluators='[{name: arc@ARC}]' \
   +checkpoint_path=/workspace/checkpoints/trm_arc2_run1
+```
+
+Local smoke (CPU/1‑GPU, tiny dataset, 1 epoch):
+```bash
+DISABLE_COMPILE=1 WANDB_MODE=disabled WANDB_DISABLED=true \
+  python trm_repo/pretrain.py \
+  arch=trm data_paths="[/workspace/data/arc2concept-aug-100]" \
+  epochs=1 eval_interval=1 \
+  arch.hidden_size=64 arch.num_heads=4 \
+  arch.L_layers=1 arch.H_cycles=1 arch.L_cycles=1 \
+  arch.puzzle_emb_ndim=0 arch.puzzle_emb_len=0 \
+  arch.forward_dtype=float32 \
+  evaluators='[{name: arc@ARC}]' \
+  +run_name=smoke_local \
+  +checkpoint_path=/workspace/checkpoints/smoke_local
 ```
 
 ---
@@ -316,4 +841,322 @@ DISABLE_COMPILE=1 torchrun --nproc-per-node 4 --rdzv_backend=c10d --rdzv_endpoin
 
 ---
 
-If you want a tailored command bundle for a specific provider/region or a different GPU count, let me know your constraints and I’ll adapt the hyperparameters and provisioning steps.
+If you want a tailored command bundle for a specific provider/region or a different GPU count, let me know your constraints and I'll adapt the hyperparameters and provisioning steps.
+
+---
+
+## 15) Troubleshooting: Common Issues & Solutions
+
+This section documents issues encountered during actual production runs and their fixes.
+
+### A) Dependency Installation Issues
+
+**Problem 1: antlr4-python3-runtime fails with setuptools TypeError**
+```
+TypeError: canonicalize_version() got an unexpected keyword argument 'strip_trailing_zero'
+```
+
+**Solution:** Downgrade setuptools before installing omegaconf/hydra:
+```bash
+pip install 'setuptools<70.0.0'
+pip install omegaconf hydra-core  # Now works
+```
+
+**Problem 2: adam-atan2 fails to build**
+Expected on some systems. Code falls back to Adam automatically.
+
+**Solution:** Ensure CUDA devel tools + correct TORCH_CUDA_ARCH_LIST:
+```bash
+# Use devel image: pytorch/pytorch:2.4.0-cuda12.1-cudnn9-devel
+export TORCH_CUDA_ARCH_LIST="9.0"  # H100 (8.0 for A100, 8.9 for L40S)
+export FORCE_CUDA=1
+pip install --no-cache-dir --no-build-isolation adam-atan2
+```
+
+### B) PATH Issues
+
+**Problem: wandb/torchrun commands not found after pip install**
+
+**Root cause:** User-level pip installs to `~/.local/bin`, not in PATH by default.
+
+**Solution:** Add to PATH in all scripts and sessions:
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+wandb login <KEY>  # Now works
+```
+
+**Best practice:** Add to `.bashrc` or use root pip installs (with `sudo`).
+
+### C) Dataset Building Issues
+
+**Problem: PermissionError when building dataset**
+```
+PermissionError: [Errno 13] Permission denied: '/workspace/data'
+```
+
+**Solution:** Create workspace directories with correct ownership:
+```bash
+sudo mkdir -p /workspace/data
+sudo chown -R ubuntu:ubuntu /workspace  # Replace 'ubuntu' with your user
+python3 -m dataset.build_arc_dataset ...  # Now works
+```
+
+### D) Prime Intellect API Issues
+
+**Problem 1: SSH access requires pre-configured key**
+- Prime Intellect pods require SSH key set up in dashboard or via API
+- Key location: `~/.ssh/primeintellect_ed25519` (if previously configured)
+
+**Problem 2: Pod creation requires maxPrice field**
+```json
+{"detail":"Missing field: max_price not specified"}
+```
+
+**Solution:** Always include `maxPrice` in pod creation:
+```json
+{
+  "pod": {
+    "cloudId": "gpu_4x_h100",
+    "maxPrice": 10.0,  // Required
+    ...
+  }
+}
+```
+
+**Problem 3: Correct API endpoint**
+- ✅ Correct: `https://api.primeintellect.ai/api/v1/availability/`
+- ❌ Wrong: `https://api.primeintellect.ai/v1/gpus`
+
+### E) Auto-Kill Timer for Cost Control
+
+**Best practice:** Always run auto-kill script to prevent runaway costs:
+
+```bash
+# scripts/auto_kill_instance.sh
+#!/usr/bin/env bash
+POD_ID="your-pod-id"
+DURATION_MINUTES=30
+PI_TOKEN="your-token"
+
+DURATION_SECONDS=$((DURATION_MINUTES * 60))
+sleep $DURATION_SECONDS
+
+curl -s -X DELETE \
+  -H "Authorization: Bearer $PI_TOKEN" \
+  https://api.primeintellect.ai/api/v1/pods/$POD_ID
+```
+
+Run in background with nohup:
+```bash
+nohup ./auto_kill_instance.sh > /tmp/auto_kill.log 2>&1 &
+```
+
+### F) Monitoring Setup
+
+**Best practice:** Enable W&B for smoke tests/debugging:
+
+```bash
+# Export environment variables
+export PATH="$HOME/.local/bin:$PATH"
+export WANDB_PROJECT="trm-arc2-smoke-test"
+
+# Login once
+wandb login <YOUR_API_KEY>
+
+# Training will auto-log to W&B
+torchrun ... pretrain.py ...
+```
+
+**W&B dashboard:** https://wandb.ai/[username]/[project-name]
+
+### G) Training Command Checklist
+
+Before launching training, verify:
+
+1. ✅ Dataset built and accessible (`ls /workspace/data/arc2concept-aug-1000/`)
+2. ✅ GPUs detected (`nvidia-smi`)
+3. ✅ PyTorch + CUDA working (`python3 -c "import torch; print(torch.cuda.is_available())"`)
+4. ✅ PATH includes ~/.local/bin (`which wandb torchrun`)
+5. ✅ W&B logged in (`wandb whoami`)
+6. ✅ Auto-kill timer started (if using)
+7. ✅ Checkpoint directory writable (`mkdir -p /workspace/checkpoints/test && rm -rf /workspace/checkpoints/test`)
+
+---
+
+## 16) Post-Mortem: First Smoke Test (October 2025)
+
+**Purpose:** This section documents the first smoke test attempt on Prime Intellect 4×H100 infrastructure, capturing lessons learned for future runs.
+
+**Date:** 2025-10-08  
+**Provider:** Prime Intellect (4×H100-80GB @ $7.56/hr, us-central-3)  
+**Goal:** 30-minute smoke test to verify training configuration  
+**Result:** ⚠️ **INCONCLUSIVE** - Dataset built successfully but pod issues prevented training
+**Cost:** $3.78 (30 minutes)
+
+**IMPORTANT CORRECTION:** Initial analysis incorrectly identified dataset building as failed. The dataset builder created 2 of 2 expected files (train/dataset.json and test/dataset.json). TRM does NOT create 3 splits - only train and test.
+
+### Timeline (UTC)
+
+| Time | Event | Status |
+|------|-------|--------|
+| 10:30 | Instance launched | ✅ Success |
+| 10:33-10:45 | Environment setup | ✅ Success (setuptools fix worked) |
+| 10:47 | First training attempt | ❌ Failed - dataset.json not found |
+| 10:50 | Auto-kill timer started (30 min) | ⚠️ Too early! |
+| 10:54 | Dataset rebuild started | 🔄 In progress |
+| 11:04-11:06 | Dataset building (11-12 min) | ✅ Created 2/2 expected files |
+| 11:20 | Auto-kill terminated instance | ❌ Before training started |
+
+### What Went Wrong
+
+1. ~~**Dataset incomplete**~~ **CORRECTION: Dataset was COMPLETE**
+   - ✅ TRM creates only 2 splits by design: train/ and test/ (no validation split)
+   - ✅ Builder created train/dataset.json and test/dataset.json successfully
+   - ❌ **Our documentation was wrong**, not the dataset builder!
+
+2. **Auto-kill timer started too early**
+   - Started BEFORE dataset was ready
+   - Correct sequence: Build dataset → Verify → Start timer → Train
+   - Actual sequence: Start timer → Build dataset → Terminated before training
+
+3. **Incorrect verification expectations**
+   - Documentation incorrectly expected 3 files (train/val/test)
+   - TRM only creates 2 files (train/test) by design
+   - Should have verified 2 dataset.json files present, not 3
+
+### What Went Right
+
+1. ✅ All dependency fixes worked perfectly:
+   - setuptools<70.0.0 resolved antlr4-python3-runtime conflict
+   - PyTorch 2.5.1+cu121 installed successfully
+   - PATH fix for wandb/pip binaries worked
+   - W&B login successful
+
+2. ✅ Prime Intellect API integration solid:
+   - Pod provisioning worked
+   - SSH access configured correctly
+   - Auto-kill timer script executed flawlessly (just started too early)
+
+3. ✅ Permission fixes effective:
+   - /workspace directories created with correct ownership
+   - No permission errors during dataset build attempt
+
+### Resource Usage Observed
+
+- **Memory**: ~15GB peak during dataset building (out of 503GB available)
+- **Disk**: Minimal (~26GB used of 4.9TB)
+- **CPU**: 100%+ on single core during dataset build (Python process)
+- **Network**: Not measured
+
+### Cost Breakdown
+
+| Phase | Duration | Cost @ $7.56/hr |
+|-------|----------|----------------|
+| Environment setup | 15 min | $1.89 |
+| Failed training attempt | 1 min | $0.13 |
+| Dataset building (incomplete) | 12 min | $1.51 |
+| Idle waiting | 2 min | $0.25 |
+| **Total** | **30 min** | **$3.78** |
+
+### Critical Lessons Learned
+
+1. **ALWAYS verify dataset before training**
+   ```bash
+   # MANDATORY verification (must return 2: train and test)
+   find /workspace/data/arc2concept-aug-1000/ -name 'dataset.json' | wc -l
+   ```
+
+2. **NEVER start auto-kill timer early**
+   - Wait for dataset completion
+   - Verify all files exist
+   - THEN start timer
+   - THEN start training
+
+3. **Dataset building takes longer than expected**
+   - Estimated: 10-15 min
+   - Actual: 11-12 min (and incomplete)
+   - Always add buffer time
+
+4. **Silent failures are dangerous**
+   - Dataset builder can exit without error but produce incomplete output
+   - Must verify output files, not just check if process completed
+   - Implement explicit verification steps
+
+### Corrected Workflow for Next Attempt
+
+```bash
+# 1. Provision instance
+./launch_prime_intellect.py
+
+# 2. SSH and fix environment (15 min)
+ssh ubuntu@<IP>
+pip install 'setuptools<70.0.0'
+# ... (full setup)
+
+# 3. Build dataset (15 min)
+cd /workspace/trm/trm_repo
+python3 -m dataset.build_arc_dataset \
+  --input-file-prefix kaggle/combined/arc-agi \
+  --output-dir /workspace/data/arc2concept-aug-1000 \
+  --subsets training2 evaluation2 concept \
+  --test-set-name evaluation2
+
+# 4. VERIFY dataset (MANDATORY)
+echo "Verifying dataset..."
+FILE_COUNT=$(find /workspace/data/arc2concept-aug-1000/ -name 'dataset.json' | wc -l)
+if [ "$FILE_COUNT" != "2" ]; then
+  echo "❌ Dataset verification failed! Found $FILE_COUNT files, expected 2"
+  exit 1
+fi
+ls -lh /workspace/data/arc2concept-aug-1000/{train,test}/dataset.json
+echo "✅ Dataset verified!"
+
+# 5. Start auto-kill timer (ONLY AFTER verification)
+./auto_kill.sh $POD_ID 35 > /tmp/auto_kill.log 2>&1 &
+echo $! > /tmp/auto_kill.pid
+
+# 6. Start training
+tmux new-session -d -s trm-smoke "torchrun ... pretrain.py ..."
+
+# 7. Monitor
+tail -f /workspace/training.log | grep -E 'wandb|loss|step'
+```
+
+### Updated Cost Estimate for Successful Smoke Test
+
+Based on this experience, realistic smoke test cost:
+
+| Phase | Duration | Cost @ $7.56/hr |
+|-------|----------|----------------|
+| Provisioning | 5 min | $0.63 |
+| Environment setup | 15 min | $1.89 |
+| Dataset building + verification | 18 min | $2.27 |
+| Training (30 min) | 30 min | $3.78 |
+| Buffer/monitoring | 5 min | $0.63 |
+| **Total** | **~73 min** | **~$9.20** |
+
+Previous estimate was $8.20 - now updated to **$9-10 range** for safety.
+
+### CORRECTION (Post-Investigation)
+
+**Dataset builder worked correctly!** After reviewing TRM source code (`dataset/build_arc_dataset.py`):
+
+1. ✅ TRM creates **only 2 splits by design** (train and test), NOT 3
+2. ✅ train/ contains: training2 + concept subsets
+3. ✅ test/ contains: evaluation2 subset
+4. ❌ NO validation split is created (this is intentional)
+5. ✅ The "2 of 3 files" was actually **2 of 2 files** - **SUCCESS!**
+
+**Initial analysis was wrong** - documentation incorrectly assumed 3 splits based on typical ML workflows. TRM's design does not include a validation split.
+
+### Recommendations
+
+1. ✅ **Use updated workflow** with explicit verification steps
+2. ✅ **Budget $10 for smoke tests** (not $6-8)
+3. ⚠️ **Consider smaller dataset for smoke test**: Use arc2concept-aug-100 to reduce build time from 15 min to ~2-3 min
+4. ✅ **Always verify before starting costly operations** (training, long runs)
+5. ✅ **Document ALL silent failures** for debugging
+
+---
+
+**Next attempt:** Follow corrected workflow above. Verify dataset completion before ANY timer or training.

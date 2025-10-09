@@ -1,0 +1,204 @@
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nccl-16gpu-master
+  namespace: default
+  labels:
+    app: nccl-16gpu
+spec:
+  selector:
+    app: nccl-16gpu
+    role: master
+  ports:
+    - name: rendezvous
+      port: 29500
+      targetPort: 29500
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: test-nccl-16gpu-master
+  namespace: default
+  labels:
+    app: nccl-16gpu
+    role: master
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: nccl-16gpu
+        role: master
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        gpu.nvidia.com/class: H200
+      containers:
+      - name: nccl-test
+        image: pytorch/pytorch:2.4.0-cuda12.1-cudnn9-devel
+        ports:
+          - containerPort: 29500
+            name: rendezvous
+        env:
+          - name: NCCL_ASYNC_ERROR_HANDLING
+            value: "1"
+          - name: NCCL_DEBUG
+            value: INFO
+          - name: RDZV_ID
+            value: nccl-16gpu
+        command: ["bash", "-c"]
+        args:
+          - |
+            set -e
+            echo "=== 16-GPU Multi-Node NCCL Test (MASTER: rank 0) ==="
+            echo "Date: $(date)"
+            echo ""
+            echo "=== GPU Detection ==="
+            nvidia-smi --list-gpus || true
+            echo "GPU count: $(nvidia-smi --list-gpus | wc -l)"
+            echo ""
+            echo "=== Node Information ==="
+            echo "Hostname: $(hostname)"
+            echo "IP Address: $(hostname -I)"
+            echo ""
+            echo "=== NCCL Environment ==="
+            env | grep -E "^NCCL_|^CUDA|^NVIDIA" || true
+            echo ""
+            echo "=== Write torch distributed test script ==="
+            cat > /tmp/test_dist.py << 'EOF'
+            import torch
+            import torch.distributed as dist
+            import os, socket
+
+            def test_distributed():
+                dist.init_process_group(backend='nccl')
+                rank = dist.get_rank()
+                world_size = dist.get_world_size()
+                local_rank = int(os.environ.get('LOCAL_RANK', 0))
+                device = torch.device(f'cuda:{local_rank}')
+                hostname = socket.gethostname()
+                print(f"[Rank {rank}/{world_size}] Host: {hostname} | Local rank: {local_rank} | Device: {torch.cuda.get_device_name(device)}")
+                tensor = torch.ones(1000, 1000, device=device) * rank
+                dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+                expected = sum(range(world_size)) * tensor.numel()
+                actual = float(tensor.sum().item())
+                print(f"[Rank {rank}] After all-reduce: tensor.sum() = {actual:.0f} (expected {expected:.0f})")
+                ok = abs(actual - expected) < 1e-3
+                print(f"[Rank {rank}] {'✅ PASS' if ok else '❌ FAIL'}")
+                dist.destroy_process_group()
+
+            if __name__ == '__main__':
+                test_distributed()
+            EOF
+
+            POD_IP=$(hostname -i)
+            echo "=== Starting torchrun (master at $POD_IP, static rendezvous) ==="
+            torchrun \
+              --nnodes=2 \
+              --nproc-per-node=8 \
+              --node_rank=0 \
+              --master_addr=${POD_IP} \
+              --master_port=29500 \
+              /tmp/test_dist.py
+            echo "=== NCCL 16-GPU Test Complete (MASTER) ==="
+        resources:
+          requests:
+            nvidia.com/gpu: 8
+            cpu: "32"
+            memory: 256Gi
+          limits:
+            nvidia.com/gpu: 8
+            cpu: "32"
+            memory: 256Gi
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: test-nccl-16gpu-worker
+  namespace: default
+  labels:
+    app: nccl-16gpu
+    role: worker
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: nccl-16gpu
+        role: worker
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        gpu.nvidia.com/class: H200
+      initContainers:
+      - name: wait-for-master
+        image: python:3.11-slim
+        command: ["python", "-c", "import socket,time,sys; host='nccl-16gpu-master'; port=29500; print(f'Waiting for {host}:{port}...');\nfor i in range(600):\n    try:\n        s=socket.create_connection((host, port), timeout=2); s.close(); print('Master reachable'); sys.exit(0)\n    except Exception:\n        time.sleep(1)\nprint('Timeout waiting for master'); sys.exit(1)"]
+      containers:
+      - name: nccl-test
+        image: pytorch/pytorch:2.4.0-cuda12.1-cudnn9-devel
+        env:
+          - name: NCCL_ASYNC_ERROR_HANDLING
+            value: "1"
+          - name: NCCL_DEBUG
+            value: INFO
+          - name: RDZV_ID
+            value: nccl-16gpu
+        command: ["bash", "-c"]
+        args:
+          - |
+            set -e
+            echo "=== 16-GPU Multi-Node NCCL Test (WORKER: rank 1) ==="
+            echo "Date: $(date)"
+            echo ""
+            echo "=== GPU Detection ==="
+            nvidia-smi --list-gpus || true
+            echo "GPU count: $(nvidia-smi --list-gpus | wc -l)"
+            echo ""
+            echo "=== NCCL Environment ==="
+            env | grep -E "^NCCL_|^CUDA|^NVIDIA" || true
+
+            cat > /tmp/test_dist.py << 'EOF'
+            import torch
+            import torch.distributed as dist
+            import os, socket
+            def test_distributed():
+                dist.init_process_group(backend='nccl')
+                rank = dist.get_rank(); ws = dist.get_world_size()
+                local_rank = int(os.environ.get('LOCAL_RANK', 0))
+                device = torch.device(f'cuda:{local_rank}')
+                hostname = socket.gethostname()
+                print(f"[Rank {rank}/{ws}] Host: {hostname} | Local rank: {local_rank} | Device: {torch.cuda.get_device_name(device)}")
+                tensor = torch.ones(1000, 1000, device=device) * rank
+                dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+                expected = sum(range(ws)) * tensor.numel()
+                actual = float(tensor.sum().item())
+                print(f"[Rank {rank}] After all-reduce: tensor.sum() = {actual:.0f} (expected {expected:.0f})")
+                ok = abs(actual - expected) < 1e-3
+                print(f"[Rank {rank}] {'✅ PASS' if ok else '❌ FAIL'}")
+                dist.destroy_process_group()
+            if __name__ == '__main__':
+                test_distributed()
+            EOF
+
+            echo "=== Starting torchrun (worker connects to nccl-16gpu-master:29500) ==="
+            torchrun \
+              --nnodes=2 \
+              --nproc-per-node=8 \
+              --node_rank=1 \
+              --master_addr=nccl-16gpu-master \
+              --master_port=29500 \
+              /tmp/test_dist.py
+            echo "=== NCCL 16-GPU Test Complete (WORKER) ==="
+        resources:
+          requests:
+            nvidia.com/gpu: 8
+            cpu: "32"
+            memory: 256Gi
+          limits:
+            nvidia.com/gpu: 8
+            cpu: "32"
+            memory: 256Gi

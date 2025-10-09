@@ -1,0 +1,177 @@
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: trm-smoke-master-docker
+  namespace: default
+  labels:
+    app: trm-smoke-docker
+spec:
+  selector:
+    app: trm-smoke-docker
+    role: master
+  ports:
+    - name: rendezvous
+      port: 29500
+      targetPort: 29500
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: trm-smoke-master-docker
+  namespace: default
+  labels:
+    app: trm-smoke-docker
+    role: master
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  activeDeadlineSeconds: 3600
+  template:
+    metadata:
+      labels:
+        app: trm-smoke-docker
+        role: master
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        gpu.nvidia.com/class: H200
+      containers:
+      - name: trm-trainer
+        image: ghcr.io/seconds-0/trm-train:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+          - containerPort: 29500
+            name: rendezvous
+        env:
+        - name: NCCL_ASYNC_ERROR_HANDLING
+          value: "1"
+        - name: NCCL_DEBUG
+          value: WARN
+        - name: RDZV_ID
+          value: trm-smoke-test-prebuilt
+        command: ["bash", "-lc"]
+        args:
+          - |
+            set -e
+            echo "=== TRM Smoke (MASTER, prebuilt image) ==="
+            nvidia-smi --query-gpu=name,memory.total --format=csv
+
+            echo "=== Build dataset ==="
+            python -m trm_repo.dataset.build_arc_dataset \
+              --input-file-prefix trm_repo/kaggle/combined/arc-agi \
+              --output-dir /workspace/data/arc2concept-aug-1000 \
+              --subsets training2 evaluation2 concept \
+              --test-set-name evaluation2
+
+            test "$(find /workspace/data/arc2concept-aug-1000 -name dataset.json | wc -l)" = 2
+
+            echo "=== Start training (MASTER) ==="
+            export WANDB_DISABLED=true
+            export DISABLE_COMPILE=1
+            POD_IP=$(hostname -i)
+            torchrun \
+              --nnodes=2 \
+              --nproc-per-node=8 \
+              --node_rank=0 \
+              --master_addr=${POD_IP} \
+              --master_port=29500 \
+              trm_repo/pretrain.py \
+              arch=trm \
+              data_paths='[/workspace/data/arc2concept-aug-1000]' \
+              arch.L_layers=2 arch.H_cycles=3 arch.L_cycles=6 \
+              global_batch_size=1536 \
+              +run_name=smoke_16gpu_coreweave_prebuilt \
+              ema=True \
+              +checkpoint_path=/workspace/checkpoints/smoke_test \
+              2>&1 | tee /workspace/training.log
+        resources:
+          requests:
+            nvidia.com/gpu: 8
+            cpu: "32"
+            memory: 256Gi
+          limits:
+            nvidia.com/gpu: 8
+            cpu: "32"
+            memory: 256Gi
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: trm-smoke-worker-docker
+  namespace: default
+  labels:
+    app: trm-smoke-docker
+    role: worker
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  activeDeadlineSeconds: 3600
+  template:
+    metadata:
+      labels:
+        app: trm-smoke-docker
+        role: worker
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        gpu.nvidia.com/class: H200
+      initContainers:
+      - name: wait-for-master
+        image: python:3.11-slim
+        command: ["python", "-c", "import socket,time,sys; host='trm-smoke-master-docker'; port=29500; print(f'Waiting for {host}:{port}...');\nfor i in range(600):\n    try:\n        s=socket.create_connection((host, port), timeout=2); s.close(); print('Master reachable'); sys.exit(0)\n    except Exception:\n        time.sleep(1)\nprint('Timeout waiting for master'); sys.exit(1)"]
+      containers:
+      - name: trm-trainer
+        image: ghcr.io/seconds-0/trm-train:latest
+        imagePullPolicy: IfNotPresent
+        env:
+        - name: NCCL_ASYNC_ERROR_HANDLING
+          value: "1"
+        - name: NCCL_DEBUG
+          value: WARN
+        - name: RDZV_ID
+          value: trm-smoke-test-prebuilt
+        command: ["bash", "-lc"]
+        args:
+          - |
+            set -e
+            echo "=== TRM Smoke (WORKER, prebuilt image) ==="
+            nvidia-smi --query-gpu=name,memory.total --format=csv
+
+            echo "=== Build dataset ==="
+            python -m trm_repo.dataset.build_arc_dataset \
+              --input-file-prefix trm_repo/kaggle/combined/arc-agi \
+              --output-dir /workspace/data/arc2concept-aug-1000 \
+              --subsets training2 evaluation2 concept \
+              --test-set-name evaluation2
+
+            test "$(find /workspace/data/arc2concept-aug-1000 -name dataset.json | wc -l)" = 2
+
+            echo "=== Start training (WORKER) ==="
+            export WANDB_DISABLED=true
+            export DISABLE_COMPILE=1
+            torchrun \
+              --nnodes=2 \
+              --nproc-per-node=8 \
+              --node_rank=1 \
+              --master_addr=trm-smoke-master-docker \
+              --master_port=29500 \
+              trm_repo/pretrain.py \
+              arch=trm \
+              data_paths='[/workspace/data/arc2concept-aug-1000]' \
+              arch.L_layers=2 arch.H_cycles=3 arch.L_cycles=6 \
+              global_batch_size=1536 \
+              +run_name=smoke_16gpu_coreweave_prebuilt \
+              ema=True \
+              +checkpoint_path=/workspace/checkpoints/smoke_test \
+              2>&1 | tee /workspace/training.log
+        resources:
+          requests:
+            nvidia.com/gpu: 8
+            cpu: "32"
+            memory: 256Gi
+          limits:
+            nvidia.com/gpu: 8
+            cpu: "32"
+            memory: 256Gi
+

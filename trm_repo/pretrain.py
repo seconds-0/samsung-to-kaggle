@@ -166,12 +166,18 @@ def create_model(config: PretrainConfig, train_metadata: PuzzleDatasetMetadata, 
             config.lr
         ]
     elif config.freeze_weights:
+        # Optimize only the sparse embedding via SignSGD using the local gradient.
+        # Pass the expected trio: (local_weights [Parameter], local_ids [buffer], weights [buffer])
         optimizers = [
             CastedSparseEmbeddingSignSGD_Distributed(
-                model.model.puzzle_emb.buffers(),  # type: ignore
+                [  # type: ignore
+                    model.model.puzzle_emb.local_weights,  # type: ignore[attr-defined]
+                    model.model.puzzle_emb.local_ids,      # type: ignore[attr-defined]
+                    model.model.puzzle_emb.weights,        # type: ignore[attr-defined]
+                ],
                 lr=0,  # Needs to be set by scheduler
                 weight_decay=config.puzzle_emb_weight_decay,
-                world_size=world_size
+                world_size=world_size,
             )
         ]
         optimizer_lrs = [
@@ -179,18 +185,24 @@ def create_model(config: PretrainConfig, train_metadata: PuzzleDatasetMetadata, 
         ]
     else:
         optimizers = [
+            # Sparse embedding optimizer (expects local_weights, local_ids, weights)
             CastedSparseEmbeddingSignSGD_Distributed(
-                model.model.puzzle_emb.buffers(),  # type: ignore
+                [  # type: ignore
+                    model.model.puzzle_emb.local_weights,  # type: ignore[attr-defined]
+                    model.model.puzzle_emb.local_ids,      # type: ignore[attr-defined]
+                    model.model.puzzle_emb.weights,        # type: ignore[attr-defined]
+                ],
                 lr=0,  # Needs to be set by scheduler
                 weight_decay=config.puzzle_emb_weight_decay,
-                world_size=world_size
+                world_size=world_size,
             ),
+            # Main model optimizer
             AdamATan2(
                 model.parameters(),
                 lr=0,  # Needs to be set by scheduler
                 weight_decay=config.weight_decay,
-                betas=(config.beta1, config.beta2)
-            )
+                betas=(config.beta1, config.beta2),
+            ),
         ]
         optimizer_lrs = [
             config.puzzle_emb_lr,
