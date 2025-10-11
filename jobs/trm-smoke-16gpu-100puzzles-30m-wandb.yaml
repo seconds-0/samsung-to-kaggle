@@ -1,0 +1,224 @@
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: trm-16gpu-100p-30m-wandb-master
+  namespace: default
+  labels:
+    app: trm-16gpu-100p-30m-wandb
+spec:
+  selector:
+    app: trm-16gpu-100p-30m-wandb
+    role: master
+  ports:
+    - name: rendezvous
+      port: 29500
+      targetPort: 29500
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: trm-16gpu-100p-30m-wandb-master
+  namespace: default
+  labels:
+    app: trm-16gpu-100p-30m-wandb
+    role: master
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  ttlSecondsAfterFinished: 1200
+  template:
+    metadata:
+      labels:
+        app: trm-16gpu-100p-30m-wandb
+        role: master
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        gpu.nvidia.com/class: H200
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.4.0-cuda12.1-cudnn9-devel
+        imagePullPolicy: IfNotPresent
+        ports:
+          - containerPort: 29500
+            name: rendezvous
+        env:
+          - name: NCCL_ASYNC_ERROR_HANDLING
+            value: "1"
+          - name: NCCL_DEBUG
+            value: WARN
+          - name: WANDB_PROJECT
+            value: trm-arc2-smoke-coreweave
+          - name: WANDB_START_METHOD
+            value: thread
+          - name: DISABLE_COMPILE
+            value: "1"
+          - name: WANDB_API_KEY
+            valueFrom:
+              secretKeyRef:
+                name: wandb-api-key
+                key: token
+        command: ["bash", "-lc"]
+        args:
+          - |
+            set -euo pipefail
+            echo "=== TRM 16-GPU Tiny Smoke (100 puzzles, 30m cap, WandB) MASTER ==="; date
+            nvidia-smi --list-gpus || true
+
+            echo "=== Install deps (minimal) ==="
+            apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+            python -m pip install -U pip wheel 'setuptools<70.0.0'
+            pip install einops tqdm coolname pydantic argdantic omegaconf hydra-core packaging numba triton wandb pyyaml
+
+            echo "=== Clone repo (shallow) ==="
+            mkdir -p /workspace && cd /workspace
+            if [ ! -d trm ]; then
+              git clone --depth 1 https://github.com/seconds-0/samsung-to-kaggle.git trm
+            fi
+
+            echo "=== Build dataset (100 puzzles, no aug) ==="
+            cd /workspace/trm/trm_repo
+            python -m dataset.build_arc_dataset \
+              --input-file-prefix kaggle/combined/arc-agi \
+              --output-dir /workspace/data/arc2-100puzzles \
+              --subsets training2 evaluation2 concept \
+              --test-set-name evaluation2 \
+              --max-puzzles 100 \
+              --num-aug 0 \
+              --seed 42
+
+            FILES=$(find /workspace/data/arc2-100puzzles -name dataset.json | wc -l)
+            echo "dataset.json files: $FILES (expect 2)"; test "$FILES" = 2
+
+            echo "=== Launch 16-GPU training (master) ==="
+            export POD_IP=$(hostname -i)
+            cd /workspace/trm
+            torchrun \
+              --nnodes=2 \
+              --nproc-per-node=8 \
+              --node_rank=0 \
+              --master_addr=${POD_IP} \
+              --master_port=29500 \
+              trm_repo/pretrain.py \
+              arch=trm \
+              data_paths='[/workspace/data/arc2-100puzzles]' \
+              epochs=10000 eval_interval=10000 \
+              min_eval_interval=1000000 checkpoint_every_eval=False \
+              global_batch_size=64 \
+              arch.hidden_size=64 arch.num_heads=4 \
+              arch.L_layers=1 arch.H_cycles=1 arch.L_cycles=1 \
+              arch.puzzle_emb_ndim=0 arch.puzzle_emb_len=0 arch.forward_dtype=float32 \
+              +run_name=smoke_16gpu_100puzzles_30m_wandb
+        resources:
+          requests:
+            nvidia.com/gpu: 8
+            cpu: "32"
+            memory: 256Gi
+          limits:
+            nvidia.com/gpu: 8
+            cpu: "32"
+            memory: 256Gi
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: trm-16gpu-100p-30m-wandb-worker
+  namespace: default
+  labels:
+    app: trm-16gpu-100p-30m-wandb
+    role: worker
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  ttlSecondsAfterFinished: 1200
+  template:
+    metadata:
+      labels:
+        app: trm-16gpu-100p-30m-wandb
+        role: worker
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        gpu.nvidia.com/class: H200
+      initContainers:
+      - name: wait-for-master-service
+        image: python:3.11-slim
+        command: ["python", "-c", "import socket,time,sys; host='trm-16gpu-100p-30m-wandb-master'; port=29500; print(f'Waiting for {host}:{port}...');\nfor i in range(900):\n    try:\n        s=socket.create_connection((host, port), timeout=2); s.close(); print('Master reachable'); sys.exit(0)\n    except Exception:\n        time.sleep(1)\nprint('Timeout waiting for master'); sys.exit(1)"]
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.4.0-cuda12.1-cudnn9-devel
+        imagePullPolicy: IfNotPresent
+        env:
+          - name: NCCL_ASYNC_ERROR_HANDLING
+            value: "1"
+          - name: NCCL_DEBUG
+            value: WARN
+          - name: WANDB_PROJECT
+            value: trm-arc2-smoke-coreweave
+          - name: WANDB_START_METHOD
+            value: thread
+          - name: DISABLE_COMPILE
+            value: "1"
+          - name: WANDB_API_KEY
+            valueFrom:
+              secretKeyRef:
+                name: wandb-api-key
+                key: token
+        command: ["bash", "-lc"]
+        args:
+          - |
+            set -euo pipefail
+            echo "=== TRM 16-GPU Tiny Smoke (100 puzzles, 30m cap, WandB) WORKER ==="; date
+            nvidia-smi --list-gpus || true
+
+            echo "=== Install deps (minimal) ==="
+            apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+            python -m pip install -U pip wheel 'setuptools<70.0.0'
+            pip install einops tqdm coolname pydantic argdantic omegaconf hydra-core packaging numba triton wandb pyyaml
+
+            echo "=== Clone repo (shallow) ==="
+            mkdir -p /workspace && cd /workspace
+            if [ ! -d trm ]; then
+              git clone --depth 1 https://github.com/seconds-0/samsung-to-kaggle.git trm
+            fi
+
+            echo "=== Build dataset (100 puzzles, no aug) ==="
+            cd /workspace/trm/trm_repo
+            python -m dataset.build_arc_dataset \
+              --input-file-prefix kaggle/combined/arc-agi \
+              --output-dir /workspace/data/arc2-100puzzles \
+              --subsets training2 evaluation2 concept \
+              --test-set-name evaluation2 \
+              --max-puzzles 100 \
+              --num-aug 0 \
+              --seed 42
+
+            echo "=== Launch 16-GPU training (worker) ==="
+            cd /workspace/trm
+            torchrun \
+              --nnodes=2 \
+              --nproc-per-node=8 \
+              --node_rank=1 \
+              --master_addr=trm-16gpu-100p-30m-wandb-master \
+              --master_port=29500 \
+              trm_repo/pretrain.py \
+              arch=trm \
+              data_paths='[/workspace/data/arc2-100puzzles]' \
+              epochs=10000 eval_interval=10000 \
+              min_eval_interval=1000000 checkpoint_every_eval=False \
+              global_batch_size=64 \
+              arch.hidden_size=64 arch.num_heads=4 \
+              arch.L_layers=1 arch.H_cycles=1 arch.L_cycles=1 \
+              arch.puzzle_emb_ndim=0 arch.puzzle_emb_len=0 arch.forward_dtype=float32 \
+              +run_name=smoke_16gpu_100puzzles_30m_wandb
+        resources:
+          requests:
+            nvidia.com/gpu: 8
+            cpu: "32"
+            memory: 256Gi
+          limits:
+            nvidia.com/gpu: 8
+            cpu: "32"
+            memory: 256Gi
+

@@ -43,6 +43,13 @@ Each multi-node deployment uses:
 - Jobs: Upstream TRM commit pinned; hotpatch removed from YAMLs.
 - Default: `WANDB_DISABLED=true` unless explicitly logging.
 
+### Documentation Maintenance
+
+- Whenever we make meaningful progress (new checkpoint, eval milestone, throughput finding, infra change), update the results section of the implementation paper at `docs/trm-arc2-implementation.md` (WIP). Include:
+  - W&B run URL(s), checkpoint SHA256, evaluator submission hash
+  - Timing/throughput notes (per‑step, per‑interval), GPU utilization snapshots
+  - Any deviations from planned configs (batch size, eval cadence, compile, etc.)
+
 ### Test Plan (≈5 min each)
 
 1) Local CPU smoke
@@ -96,6 +103,8 @@ kaggle_kernel_trm/           # Kaggle kernel (script submission)
 scripts/
   train_trm_arc2.sh          # Convenience script for building data + training
   package_kaggle_weights.sh  # Package checkpoint into Kaggle dataset folder
+  monitor_dashboard.py       # Terminal (curses) dashboard for GPU/CPU monitoring
+  monitor_web.py             # HTML web dashboard for GPU/CPU monitoring
 
 docs/
   prd.md                     # Complete execution plan (constraints, API flow, commands)
@@ -636,6 +645,138 @@ Required tools for managing Kubernetes training jobs on CoreWeave:
    ```
 
 See `docs/coreweave-cli-guide.md` for complete workflows, troubleshooting, and reference.
+
+## Monitoring Tools
+
+Non-invasive monitoring tools for tracking GPU/CPU utilization during training runs.
+
+### Terminal Dashboard (Curses UI)
+
+Real-time color-coded dashboard in your terminal:
+
+```bash
+python3 scripts/monitor_dashboard.py
+```
+
+**Features:**
+- Live GPU metrics for all 16 GPUs (master + worker pods)
+- Color-coded utilization bars (green <70%, yellow 70-90%, red >90%)
+- Memory usage, temperature, power draw per GPU
+- Training progress with ETA
+- Cluster summary statistics
+- Auto-refresh every 5 seconds
+- Keyboard controls: `q` to quit, `r` to force refresh
+
+### HTML Web Dashboard
+
+Browser-based dashboard with auto-refresh:
+
+**Quick start (HTTP server mode):**
+```bash
+python3 scripts/monitor_web.py --serve --port 8000
+# Opens http://localhost:8000/trm_dashboard.html
+# Auto-updates backend + auto-refreshes in browser every 30s
+```
+
+**Other modes:**
+
+```bash
+# Single generation (manual browser refresh)
+python3 scripts/monitor_web.py --output dashboard.html
+
+# Continuous update (regenerates HTML every 30s)
+python3 scripts/monitor_web.py --output dashboard.html --watch --interval 30
+```
+
+**Features:**
+- Gradient UI with glassmorphism design
+- Summary cards: total GPUs, avg utilization, memory, temp, power
+- Training progress bar with W&B link
+- Full GPU tables for both master and worker pods
+- Mini utilization bars with color coding
+- Configurable auto-refresh interval
+
+**Pod configuration:**
+- Update `MASTER_POD` and `WORKER_POD` variables in scripts if pod names change
+- Both tools use read-only `kubectl exec` commands (zero training impact)
+
+## Checkpoint Backup & Management
+
+Training checkpoints are saved on the CoreWeave PVC (`trm-shared-pvc`) but should be backed up locally and to cloud storage for safety.
+
+### Current Checkpoint Status
+
+- **Location**: CoreWeave PVC (`trm-shared-pvc`, 500GB, RWX)
+- **Frequency**: Every `eval_interval` (~18k steps, ~2.5 hours)
+- **Size per checkpoint**: 2.3GB model + 500KB evaluator output
+- **Expected total**: ~47GB for full run (20 checkpoints)
+
+### Download Checkpoints Locally
+
+Use the provided script to download checkpoints from cluster:
+
+```bash
+# Download latest checkpoint only (~2.3GB)
+./scripts/download_checkpoints.sh latest
+
+# Download key milestones (~10-15GB total)
+./scripts/download_checkpoints.sh milestone
+
+# Download specific checkpoint
+./scripts/download_checkpoints.sh step_90595
+
+# List available checkpoints on cluster
+./scripts/download_checkpoints.sh list
+
+# Download all checkpoints (⚠️ ~47GB)
+./scripts/download_checkpoints.sh all
+```
+
+Checkpoints are saved to `checkpoints/production/` in this repository.
+
+### Cloud Storage Backup (Recommended)
+
+**TL;DR**: Use **Backblaze B2 Overdrive** for automatic offsite backup:
+- **Cost**: $0.75/month for 50GB ($1.50/month for 100GB final)
+- **Egress**: Unlimited (no download fees)
+- **Setup time**: 15 minutes
+
+**Complete guide**: `docs/checkpoint-backup-guide.md`
+
+**Quick Setup** (Backblaze B2 + rclone):
+
+```bash
+# 1. Create Backblaze B2 account (https://www.backblaze.com/b2/sign-up.html)
+# 2. Create bucket: trm-arc2-checkpoints
+# 3. Get App Key (keyID + applicationKey)
+
+# 4. Configure rclone
+rclone config
+# name: b2
+# Storage: backblaze
+# account: <keyID>
+# key: <applicationKey>
+
+# 5. Test backup
+rclone sync checkpoints/production b2:trm-arc2-checkpoints/production --progress
+
+# 6. Automate (optional - add to crontab)
+crontab -e
+# Add: 0 */6 * * * /usr/local/bin/rclone sync /Users/alexanderhuth/samsung-to-kaggle/checkpoints/production b2:trm-arc2-checkpoints/production
+```
+
+**Alternative options**: CoreWeave Object Storage (native, fastest), AWS S3, Google Cloud Storage
+
+See `docs/checkpoint-backup-guide.md` for detailed comparison and Kubernetes CronJob setup.
+
+### ⚠️ Critical: Before Cluster Teardown
+
+**MUST download before deleting PVC or cluster**:
+1. Final checkpoint (step_361049 or highest)
+2. Best checkpoint (highest pass@K from evaluator outputs)
+3. All `evaluator_ARC_step_*/submission.json` files
+
+Otherwise, all training results will be lost!
 
 ## References
 

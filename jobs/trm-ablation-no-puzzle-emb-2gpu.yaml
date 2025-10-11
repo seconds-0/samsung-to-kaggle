@@ -1,0 +1,139 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: trm-ablation-no-puzzle-emb-2gpu
+  namespace: default
+  labels:
+    app: trm-ablation-2gpu
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  activeDeadlineSeconds: 3600  # 1 hour max
+  template:
+    metadata:
+      labels:
+        app: trm-ablation-2gpu
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        gpu.nvidia.com/class: H200
+      containers:
+      - name: trm-trainer
+        image: pytorch/pytorch:2.4.0-cuda12.1-cudnn9-devel
+        env:
+        - name: WANDB_API_KEY
+          value: "140743f34f674639e4930313501dfd0c21556d89"
+        - name: WANDB_MODE
+          value: online
+        - name: WANDB_PROJECT
+          value: trm-ablation-no-puzzle-emb
+        - name: NCCL_ASYNC_ERROR_HANDLING
+          value: "1"
+        - name: NCCL_DEBUG
+          value: WARN
+        command: ["bash", "-c"]
+        args:
+          - |
+            set -e
+
+            echo "=== TRM Ablation (2xGPU, single node): puzzle_emb_ndim=0 ==="
+            echo "Date: $(date)"
+            export PATH="$HOME/.local/bin:$PATH"
+
+            echo "=== System Info ==="
+            echo "Hostname: $(hostname)"
+            nvidia-smi --query-gpu=name,memory.total --format=csv
+            echo "GPU count: $(nvidia-smi --list-gpus | wc -l)"
+
+            echo "=== Installing dependencies (minimal) ==="
+            apt-get update && apt-get install -y git build-essential && rm -rf /var/lib/apt/lists/*
+            pip install --quiet 'setuptools<70.0.0'
+            pip install --quiet einops tqdm coolname pydantic argdantic 'omegaconf>=2.3.0' 'hydra-core>=1.3.0' packaging numba triton wandb
+            export TORCH_CUDA_ARCH_LIST=9.0
+            export FORCE_CUDA=1
+            pip install --quiet --no-cache-dir --no-build-isolation adam-atan2 || echo "WARNING: adam-atan2 failed to build, fallback to Adam"
+
+            echo "=== Clone TRM and build dataset ==="
+            mkdir -p /workspace
+            cd /workspace
+            rm -rf trm
+            git clone --depth 1 https://github.com/seconds-0/samsung-to-kaggle.git trm
+            cd trm/trm_repo
+            python -c "import torch; print('Torch version:', torch.__version__)"
+
+            python -m dataset.build_arc_dataset \
+              --input-file-prefix kaggle/combined/arc-agi \
+              --output-dir /workspace/data/arc2concept-aug-1000 \
+              --subsets training2 evaluation2 concept \
+              --test-set-name evaluation2
+
+            DATASET_FILES=$(find /workspace/data/arc2concept-aug-1000/ -name 'dataset.json' 2>/dev/null | wc -l)
+            echo "Found $DATASET_FILES dataset.json files (expect 2)"
+            if [ "$DATASET_FILES" -ne 2 ]; then echo "Dataset incomplete"; exit 1; fi
+
+            echo "=== Verify dataset integrity ==="
+            python3 /workspace/trm/scripts/verify_dataset_reconstitution.py --dataset /workspace/data/arc2concept-aug-1000 --sample 200 || true
+
+            echo "=== Preflight Hydra config (2xGPU) ==="
+            python trm_repo/pretrain.py \
+              arch=trm \
+              data_paths='[/workspace/data/arc2concept-aug-1000]' \
+              arch.L_layers=2 \
+              arch.H_cycles=3 \
+              arch.L_cycles=4 \
+              arch.puzzle_emb_ndim=0 \
+              arch.puzzle_emb_len=0 \
+              global_batch_size=96 \
+              +eval_save_outputs='[inputs,preds,q_halt_logits]' \
+              eval_interval=200 \
+              +run_name=ablation_no_puzzle_emb_2gpu_$(date +%Y%m%d_%H%M) \
+              ema=True \
+              +checkpoint_path=/workspace/checkpoints/ablation_no_puzzle_emb_2gpu \
+              --cfg job || { echo 'Hydra preflight failed'; exit 1; }
+
+            echo "=== Start training (2 GPUs) ==="
+            export DISABLE_COMPILE=1
+            cd /workspace/trm
+            torchrun \
+              --nnodes=1 \
+              --nproc-per-node=2 \
+              trm_repo/pretrain.py \
+              arch=trm \
+              data_paths='[/workspace/data/arc2concept-aug-1000]' \
+              arch.L_layers=2 \
+              arch.H_cycles=3 \
+              arch.L_cycles=4 \
+              arch.puzzle_emb_ndim=0 \
+              arch.puzzle_emb_len=0 \
+              global_batch_size=96 \
+              +eval_save_outputs='[inputs,preds,q_halt_logits]' \
+              eval_interval=200 \
+              +run_name=ablation_no_puzzle_emb_2gpu_$(date +%Y%m%d_%H%M) \
+              ema=True \
+              +checkpoint_path=/workspace/checkpoints/ablation_no_puzzle_emb_2gpu \
+              2>&1 | tee /workspace/training.log
+
+            echo "=== Training complete (2 GPUs) ==="
+            ls -lh /workspace/checkpoints/ablation_no_puzzle_emb_2gpu/ || echo "No checkpoints saved"
+        resources:
+          requests:
+            nvidia.com/gpu: 2
+            cpu: "16"
+            memory: 128Gi
+          limits:
+            nvidia.com/gpu: 2
+            cpu: "16"
+            memory: 128Gi
+        volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+        - name: dshm
+          mountPath: /dev/shm
+      volumes:
+      - name: workspace
+        emptyDir:
+          sizeLimit: 100Gi
+      - name: dshm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 8Gi

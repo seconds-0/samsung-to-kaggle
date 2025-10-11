@@ -476,34 +476,34 @@ def evaluate(
                     count = m.pop("count")
                     reduced_metrics[set_name] = {k: v / count for k, v in m.items()}
 
-        # Run evaluators
-        if rank == 0:
-            print(f"\nRunning {len(evaluators)} evaluator(s)...")
-            
-        for i, evaluator in enumerate(evaluators):
-            if rank == 0:
-                print(f"Running evaluator {i+1}/{len(evaluators)}: {evaluator.__class__.__name__}")
-                
-            # Path for saving
-            evaluator_save_path = None
-            if config.checkpoint_path is not None:
-                evaluator_save_path = os.path.join(
-                    config.checkpoint_path,
-                    f"evaluator_{evaluator.__class__.__name__}_step_{train_state.step}",
-                )
-                os.makedirs(evaluator_save_path, exist_ok=True)
+    # Run evaluators (outside inference mode to avoid in-place ops issues)
+    if rank == 0:
+        print(f"\nRunning {len(evaluators)} evaluator(s)...")
 
-            # Run and log
-            metrics = evaluator.result(evaluator_save_path, rank=rank, world_size=world_size, group=cpu_group)
-            if rank == 0 and metrics is not None:
-                if reduced_metrics is None:
-                    reduced_metrics = {}
-
-                reduced_metrics.update(metrics)
-                print(f"  Completed {evaluator.__class__.__name__}")
-                
+    for i, evaluator in enumerate(evaluators):
         if rank == 0:
-            print("All evaluators completed!")
+            print(f"Running evaluator {i+1}/{len(evaluators)}: {evaluator.__class__.__name__}")
+
+        # Path for saving
+        evaluator_save_path = None
+        if config.checkpoint_path is not None:
+            evaluator_save_path = os.path.join(
+                config.checkpoint_path,
+                f"evaluator_{evaluator.__class__.__name__}_step_{train_state.step}",
+            )
+            os.makedirs(evaluator_save_path, exist_ok=True)
+
+        # Run and log
+        metrics = evaluator.result(evaluator_save_path, rank=rank, world_size=world_size, group=cpu_group)
+        if rank == 0 and metrics is not None:
+            if reduced_metrics is None:
+                reduced_metrics = {}
+
+            reduced_metrics.update(metrics)
+            print(f"  Completed {evaluator.__class__.__name__}")
+
+    if rank == 0:
+        print("All evaluators completed!")
 
     return reduced_metrics
 

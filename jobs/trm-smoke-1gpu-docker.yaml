@@ -12,7 +12,7 @@ spec:
       restartPolicy: Never
       containers:
       - name: trm-trainer
-        image: ghcr.io/seconds-0/trm-train:latest
+        image: alexthuth/trm-arc2:latest
         imagePullPolicy: IfNotPresent
         command: ["bash", "-lc"]
         args:
@@ -51,4 +51,3 @@ spec:
             nvidia.com/gpu: 1
             cpu: "8"
             memory: 32Gi
-

@@ -247,9 +247,16 @@ Budgeting on CoreWeave: check the “Instance Pricing” page in the CW docs por
 
 ---
 
-## 3c) Docker Workflow (Pre-Built Images)
+## 3c) Docker Workflow (Pre-Built Images) - RECOMMENDED
 
-As an alternative to inline setup scripts in Kubernetes Jobs, you can use pre-built Docker images. This dramatically reduces startup time (~1-2 min vs ~10-15 min) and ensures consistency across runs.
+**✅ MIGRATION COMPLETE:** We have successfully migrated from GitHub Container Registry (GHCR) to Docker Hub due to size limitations. The pre-built image is now available and ready for use.
+
+### Docker Hub Image Details
+
+- **Repository:** `alexthuth/trm-arc2`
+- **Latest Tag:** `alexthuth/trm-arc2:latest`
+- **URL:** https://hub.docker.com/r/alexthuth/trm-arc2
+- **Status:** ✅ **PRODUCTION READY**
 
 ### Benefits of Docker Approach
 
@@ -257,37 +264,30 @@ As an alternative to inline setup scripts in Kubernetes Jobs, you can use pre-bu
 - ✅ **Reproducible:** Same image works locally, on RunPod, and on CoreWeave
 - ✅ **Cacheable:** Build once, run many times
 - ✅ **Testable:** Validate environment locally before GPU runs
+- ✅ **No size limits:** Docker Hub handles large images without issues
+- ✅ **Automated updates:** Image rebuilds automatically on code changes
 
-### Complete Docker Validation Workflow
+### Quick Start with Docker Hub Image
 
-See `docs/docker-workflow-guide.md` for the complete validation plan. Summary:
-
-**1. Local Validation (Required, ~10-15 min)**
+**1. Pull the Image**
 ```bash
-# Build for CoreWeave's linux/amd64 architecture
-docker buildx build --platform linux/amd64 -t alexthuth/trm-arc2:v1 --load .
+docker pull alexthuth/trm-arc2:latest
+```
 
+**2. Validate Environment**
+```bash
 # Test Python environment
-docker run --rm alexthuth/trm-arc2:v1 python -c "import torch, hydra, einops; print('✅ OK')"
+docker run --rm alexthuth/trm-arc2:latest python -c "import torch, hydra, einops; print('✅ OK')"
 
 # Test Hydra config parsing
-docker run --rm alexthuth/trm-arc2:v1 bash -c "
+docker run --rm alexthuth/trm-arc2:latest bash -c "
   cd /workspace/trm && python trm_repo/pretrain.py --help | head -20
 "
 ```
 
-**2. Push to Docker Hub**
-```bash
-# Build and push
-docker buildx build --platform linux/amd64 -t alexthuth/trm-arc2:v1 --push .
-
-# Verify
-docker manifest inspect alexthuth/trm-arc2:v1
-```
-
 **3. Use in CoreWeave Job**
 
-Instead of inline `apt-get` + `pip install`, use your image:
+Replace inline setup with the pre-built image:
 
 ```yaml
 apiVersion: batch/v1
@@ -305,7 +305,7 @@ spec:
         nvidia.com/gpu.product: NVIDIA-H200-SXM5-141GB
       containers:
       - name: trainer
-        image: alexthuth/trm-arc2:v1  # <-- Your pre-built image
+        image: alexthuth/trm-arc2:latest  # <-- Docker Hub image
         imagePullPolicy: Always
         command: ["bash", "-c"]
         args:
@@ -313,7 +313,7 @@ spec:
             set -euo pipefail
             cd /workspace/trm/trm_repo
 
-            # Build dataset (already has all dependencies!)
+            # Build dataset (dependencies already installed!)
             python -m dataset.build_arc_dataset \
               --input-file-prefix kaggle/combined/arc-agi \
               --output-dir /workspace/data/arc2concept-aug-100 \
@@ -346,20 +346,192 @@ spec:
             memory: 128Gi
 ```
 
-See `jobs/trm-h200-smoke-docker.yaml` for the complete example.
+### Enable Live Telemetry (W&B)
 
-**Startup time comparison:**
-- Inline script: ~10-15 min (apt-get + pip installs every time)
-- Docker image: ~1-2 min (pull cached image, start immediately)
+By default the image disables W&B via `WANDB_MODE=disabled` and `WANDB_DISABLED=true`. To see losses/metrics live, explicitly enable W&B and provide credentials.
 
-**When to use Docker:**
-- Multiple smoke tests or training runs (amortize build time)
-- Debugging CoreWeave issues (iterate faster with cached image)
-- Production training (consistent environment, faster restarts)
+Kubernetes (recommended via Secret):
+```bash
+# Create once per cluster/namespace (do NOT commit the key)
+kubectl create secret generic wandb-api-key \
+  --from-literal=token='<YOUR_WANDB_API_KEY>'
+```
 
-**When to use inline scripts:**
-- One-off experiments where build time > script time
-- Rapid prototyping with frequently changing dependencies
+Inject into your Job and override the defaults:
+```yaml
+      containers:
+      - name: trainer
+        env:
+        - name: WANDB_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: wandb-api-key
+              key: token
+        - name: WANDB_PROJECT
+          value: trm-arc2
+        - name: WANDB_ENTITY   # optional; set to your W&B team/user
+          value: your-entity
+        - name: WANDB_MODE     # ensure online logging
+          value: online
+        - name: WANDB_DISABLED # override image default (must be empty)
+          value: ""
+```
+
+Also add `project_name=trm-arc2` to the training command so runs have a clear project in W&B:
+```bash
+... trm_repo/pretrain.py arch=trm ... project_name=trm-arc2 +run_name=smoke_h200_docker ...
+```
+
+Local Docker (single GPU) with telemetry:
+```bash
+# Mount your workspace for checkpoints, mount a data dir, enable W&B
+docker run --rm -it --gpus all --shm-size=1g \
+  -e WANDB_API_KEY="$WANDB_API_KEY" \
+  -e WANDB_PROJECT=trm-arc2 \
+  -e WANDB_MODE=online \
+  -e WANDB_DISABLED= \
+  -v "$PWD":/workspace/trm \
+  -v /path/to/data:/workspace/data \
+  alexthuth/trm-arc2:latest bash -lc '
+    cd /workspace/trm && \
+    DISABLE_COMPILE=1 torchrun --nproc-per-node 1 trm_repo/pretrain.py \
+      arch=trm data_paths="[/workspace/data/arc2concept-aug-100]" \
+      epochs=1 eval_interval=1 arch.L_layers=1 arch.H_cycles=1 arch.L_cycles=1 \
+      arch.hidden_size=64 arch.num_heads=4 arch.puzzle_emb_ndim=0 arch.puzzle_emb_len=0 \
+      arch.forward_dtype=float32 project_name=trm-arc2 +run_name=smoke_local_docker \
+      +checkpoint_path=/workspace/checkpoints/smoke_local_docker'
+```
+
+Notes:
+- `WANDB_DISABLED` must be unset/empty to enable logging (setting `false` still disables it).
+- The training script prints progress to stdout; detailed loss/metrics stream to W&B when enabled. Tail logs with `docker logs -f <container>` or `kubectl logs -f job/<name>` and open the W&B run URL printed at startup.
+
+### Image Contents
+
+The Docker Hub image includes:
+- **Base:** PyTorch 2.4.0 with CUDA 12.1 devel
+- **Dependencies:** All Python packages pre-installed
+- **CUDA Support:** Full toolkit for adam-atan2 compilation
+- **Project Code:** Complete TRM repository structure
+- **Environment:** W&B disabled by default
+
+### Migration History
+
+- **Previous:** GitHub Container Registry (GHCR) - failed due to 10GB layer limit
+- **Current:** Docker Hub - no size restrictions, reliable builds
+- **Build Process:** Automated via GitHub Actions on master branch changes
+- **Status:** ✅ Production ready, tested, and documented
+
+### When to Use Docker vs Inline Scripts
+
+**Use Docker (Recommended):**
+- ✅ Multiple smoke tests or training runs
+- ✅ Production training (consistent environment)
+- ✅ Debugging CoreWeave issues (faster iteration)
+- ✅ Team collaboration (same environment for everyone)
+
+**Use Inline Scripts:**
+- ⚠️ One-off experiments where build time > script time
+- ⚠️ Rapid prototyping with frequently changing dependencies
+- ⚠️ When you need to test dependency changes immediately
+
+### Troubleshooting
+
+**Image Pull Issues:**
+```bash
+# Check if image exists
+docker manifest inspect alexthuth/trm-arc2:latest
+
+# Pull with explicit tag
+docker pull alexthuth/trm-arc2:latest
+```
+
+**CUDA Not Available:**
+```bash
+# Test with GPU support
+docker run --rm --gpus all alexthuth/trm-arc2:latest nvidia-smi
+```
+
+**For complete Docker Hub migration documentation, see:** `docs/dockerhub-migration-complete.md`
+
+---
+
+## 3d) Production Stack (16×GPU, Kubernetes)
+
+Authoritative manifests in `jobs/`:
+- `jobs/trm-shared-pvc.yaml`: RWX PVC (500Gi, storage class `shared-vast`).
+- `jobs/trm-production-16gpu-docker.yaml`: 2×8 GPUs (H200) with pinned Docker Hub image `alexthuth/trm-arc2@sha256:479572c8...ec2873b`, W&B online, `/dev/shm` (8Gi), `OMP_NUM_THREADS=1`, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, `arch.L_cycles=4`, `global_batch_size=768`, `eval_interval=800` (must divide `epochs=100000`), `checkpoint_every_eval=True`.
+- `jobs/trm-production-smoke-16gpu.yaml`: production‑parity stack but 1 epoch with `epochs=1 eval_interval=1 checkpoint_every_eval=True` to force a checkpoint + evaluator run.
+
+Important: Mount the shared PVC only to data and checkpoints via subPath to avoid shadowing the image’s code under `/workspace/trm`:
+```yaml
+volumeMounts:
+- name: trm-shared
+  mountPath: /workspace/data
+  subPath: data
+- name: trm-shared
+  mountPath: /workspace/checkpoints
+  subPath: checkpoints
+```
+This keeps the prebuilt Docker image’s repository intact while persisting datasets and checkpoints on the PVC.
+
+One‑time setup:
+```bash
+kubectl apply -f jobs/trm-shared-pvc.yaml
+kubectl get pvc trm-shared-pvc
+```
+
+Run a production‑parity smoke (recommended):
+```bash
+kubectl apply -f jobs/trm-production-smoke-16gpu.yaml
+kubectl logs -f job/trm-prod-smoke-master
+```
+
+Run the full production job:
+```bash
+kubectl apply -f jobs/trm-production-16gpu-docker.yaml
+kubectl logs -f job/trm-production-master-docker
+```
+
+Validation checklist (production smoke):
+- W&B run URL printed in master logs; metrics stream during TRAIN.
+- Checkpoint saved under `/workspace/checkpoints/prod_smoke/step_*` (PVC).
+- Evaluator writes `/workspace/checkpoints/prod_smoke/evaluator_ARC_step_*/submission.json`.
+- No NCCL/DataLoader/compile errors.
+
+Post‑smoke quick inference (optional):
+```bash
+# Pick latest checkpoint
+CKPT=$(kubectl exec -ti $(kubectl get pod -l job-name=trm-prod-smoke-master -o jsonpath='{.items[0].metadata.name}') -- \
+  bash -lc "ls -1t /workspace/checkpoints/prod_smoke/step_* | head -n1" | tr -d '\r')
+
+# Package to Kaggle format
+kubectl exec -ti $(kubectl get pod -l job-name=trm-prod-smoke-master -o jsonpath='{.items[0].metadata.name}') -- \
+  bash -lc "cd /workspace/trm && scripts/package_kaggle_weights.sh $CKPT /workspace/kaggle_trm_weights"
+
+# Run minimal inference on evaluation puzzles
+kubectl exec -ti $(kubectl get pod -l job-name=trm-prod-smoke-master -o jsonpath='{.items[0].metadata.name}') -- \
+  bash -lc "cd /workspace/trm && \
+    python kaggle_trm_code/infer_trm_arc.py /workspace/data/arc2concept-aug-1000/test_puzzles.json \
+      /workspace/kaggle_trm_weights/weights \
+      /workspace/checkpoints/prod_smoke/submission_from_kaggle_infer.json && \
+    head -n 2 /workspace/checkpoints/prod_smoke/submission_from_kaggle_infer.json"
+```
+
+Notes:
+- The master builds the dataset if missing; worker waits. Subsequent runs reuse the PVC.
+- Use subPath mounts for `/workspace/data` and `/workspace/checkpoints` only; do not mount the PVC over `/workspace` or you will hide the prebuilt code.
+- The evaluator detaches tensors internally to be safe under inference mode and distributed gather.
+- Epoch time on 16×H200 is ~3–7 minutes after dataset exists; first build adds ~10–15 minutes.
+
+### Eval Cadence (~5k steps per eval)
+
+- `eval_interval` represents “epochs per eval”, not steps. Steps per eval are approximately:
+  `steps_per_eval ≈ eval_interval × (dataset_factor) ÷ global_batch_size`.
+- With ARC‑AGI‑2 (dataset_factor ≈ 5,545 observed) and `global_batch_size=768`, `eval_interval=800` yields ~5,780 steps per eval. Ensure `eval_interval` divides `epochs` (100,000).
+- If eval overhead is high, relax to `eval_interval≈1000` (~7,220 steps/eval) to reduce frequency.
+- Checkpointing: set `checkpoint_every_eval=True` so every eval emits a checkpoint for A/B comparisons and inference.
+- Note: The code does not require `epochs` to be divisible by `eval_interval`.
 
 ---
 
@@ -424,7 +596,7 @@ Notes:
 ## 5) Training Parameters & Launch (4×H100)
 
 Baseline TRM settings:
-- `arch=trm`, `arch.L_layers=2`, `arch.H_cycles=3`, `arch.L_cycles=4` (or 6)
+- `arch=trm`, `arch.L_layers=2`, `arch.H_cycles=3`, `arch.L_cycles=4`
 - `global_batch_size`: start from 768 and adjust to VRAM
 - Optimizer: AdamATan2 (installed above)
 - Precision: `arch.forward_dtype=bfloat16`
@@ -983,7 +1155,207 @@ Before launching training, verify:
 
 ---
 
-## 16) Post-Mortem: First Smoke Test (October 2025)
+## 16) Best Practices & Production Improvements
+
+This section documents recommendations from production code reviews and operational experience.
+
+### A) Security: Secrets Management
+
+**Issue**: WANDB_API_KEY hardcoded in YAML files is a security risk.
+
+**Impact**:
+- Medium-High for production (credentials exposed in repo)
+- Low for 1-hour smoke tests (limited exposure window)
+
+**Recommendation**: Use Kubernetes Secrets for production runs.
+
+**Implementation**:
+
+```bash
+# Create secret once per cluster/namespace (do NOT commit the key)
+kubectl create secret generic trm-secrets \
+  --from-literal=wandb-api-key='140743f34f674639e4930313501dfd0c21556d89'
+
+# Verify secret exists
+kubectl get secret trm-secrets
+```
+
+**Use in YAML** (replace hardcoded env):
+
+```yaml
+# Before (insecure):
+env:
+- name: WANDB_API_KEY
+  value: "140743f34f674639e4930313501dfd0c21556d89"  # ❌ Hardcoded
+
+# After (secure):
+env:
+- name: WANDB_API_KEY
+  valueFrom:
+    secretKeyRef:
+      name: trm-secrets
+      key: wandb-api-key  # ✅ From secret
+```
+
+**Alternative**: Use `envFrom` for multiple secrets:
+
+```yaml
+containers:
+- name: trainer
+  envFrom:
+  - secretRef:
+      name: trm-secrets  # Loads all keys as env vars
+```
+
+**Note**: For one-off smoke tests (<1 hour), hardcoded keys are acceptable. Always use secrets for:
+- Production runs (>1 day)
+- Shared repos (public or team)
+- CI/CD pipelines
+
+### B) PVC Sharing for Multi-Node Training
+
+**Issue**: Worker rebuilds dataset (15 min) because it uses ephemeral `emptyDir` storage.
+
+**Impact**:
+- Low for 1-hour ablation tests (~20% overhead)
+- Medium for 3-day production runs (wasted compute, duplicate work)
+
+**Trade-offs**:
+
+| Approach | Pros | Cons |
+|----------|------|------|
+| **emptyDir** (current) | Simple, no contention, independent | Rebuilds dataset (~15 min), no shared checkpoints |
+| **Shared PVC (RWX)** | Dataset built once, shared checkpoints, faster startup | Requires RWX mode, potential contention, complex cleanup |
+| **Separate PVCs** | No contention, isolated | More complex, still rebuilds dataset |
+
+**Current Status**:
+- Existing PVC: `trm-workspace-pvc` is **RWO** (ReadWriteOnce) - only one pod can mount
+- Multi-node requires either **RWX** (ReadWriteMany) PVC or separate PVCs
+
+**Recommendation**:
+
+**For 1-hour ablation tests**: Keep current `emptyDir` approach (simpler, works fine)
+
+**For production runs**: Share PVC if RWX available:
+
+```yaml
+# Check if your storage class supports RWX
+kubectl get storageclass shared-vast -o yaml | grep -i access
+
+# If RWX supported, update worker to use same PVC:
+volumes:
+- name: workspace
+  persistentVolumeClaim:
+    claimName: trm-workspace-pvc  # Same as master
+```
+
+**If only RWO available**, alternatives:
+1. Keep `emptyDir` (accept 15 min overhead)
+2. Mount PVC read-only on worker (if supported)
+3. Create separate worker PVC and sync after master builds
+
+**Storage class reference**:
+- `shared-vast` (CoreWeave): Supports RWX for shared filesystems
+- Check with `kubectl get storageclass` for your cluster
+
+### C) Checkpoint Configuration
+
+**Status**: Default TRM config includes `checkpoint_every_eval: true`
+
+**Best Practice**: Always set explicit checkpoint path:
+
+```yaml
++checkpoint_path=/workspace/checkpoints/ablation_no_puzzle_emb
+```
+
+**This ensures**:
+- Checkpoints saved at every eval interval
+- Artifacts persist on PVC (if mounted)
+- Easy to locate for post-training analysis
+
+**Verification**:
+```bash
+# List checkpoints on master pod
+kubectl exec trm-ablation-master-8kn26 -- \
+  ls -lh /workspace/checkpoints/ablation_no_puzzle_emb/
+
+# Check evaluator outputs
+kubectl exec trm-ablation-master-8kn26 -- \
+  find /workspace/checkpoints -name submission.json
+```
+
+### D) Evaluation Cadence
+
+**Current ablation config**: `eval_interval=200` (epochs between evaluations)
+
+**Analysis**:
+- `epochs=100000` (default total)
+- `eval_interval=200` divides evenly (500 evals total)
+- Steps per eval: ~5,780 steps (with batch_size=768, dataset_factor≈5,545)
+
+**Why this is good**:
+- Fast feedback for ablation test (eval every ~15-20 min)
+- More checkpoints = better A/B comparison
+- Divides evenly into total epochs
+
+**Production recommendation**:
+- Smoke tests: `eval_interval=200` (frequent evals, quick feedback)
+- Production: `eval_interval=800-1000` (reduce eval overhead, fewer checkpoints)
+
+**Rule**: Always ensure `eval_interval` divides `epochs`:
+```python
+# Good: 100000 % 800 == 0
+eval_interval=800  # ✅ 125 evals
+
+# Bad: 100000 % 900 != 0
+eval_interval=900  # ❌ Uneven, may miss final eval
+```
+
+### E) Production Checklist (Summary)
+
+Before deploying production runs, verify:
+
+**Security**:
+- [ ] Secrets configured (not hardcoded)
+- [ ] API keys rotated after any leaks
+- [ ] YAML files reviewed (no sensitive data)
+
+**Storage**:
+- [ ] PVC provisioned and mounted
+- [ ] Storage class supports required access mode (RWO or RWX)
+- [ ] Disk space sufficient (~50GB per checkpoint, 10-20 checkpoints)
+
+**Configuration**:
+- [ ] `eval_interval` divides `epochs` evenly
+- [ ] `checkpoint_every_eval=True` (or default enabled)
+- [ ] `+checkpoint_path` specified explicitly
+- [ ] W&B project/entity configured (if online logging)
+
+**Monitoring**:
+- [ ] W&B dashboard accessible (if enabled)
+- [ ] Log aggregation working (kubectl logs)
+- [ ] Alerts set up for job failures (optional)
+
+**Cost Control**:
+- [ ] `activeDeadlineSeconds` set (hard time limit)
+- [ ] `ttlSecondsAfterFinished` set (auto-cleanup)
+- [ ] Budget alerts configured (provider-level)
+
+### F) Future Improvements (Roadmap)
+
+**Not yet implemented, but recommended**:
+
+1. **Helmfile/Kustomize**: Templatize YAMLs for DRY configuration
+2. **GPU affinity**: Pin specific GPUs to pods for consistent performance
+3. **Init containers**: Pre-pull Docker images before main container starts
+4. **Resource quotas**: Prevent runaway resource consumption
+5. **Log shipping**: Send logs to external service (CloudWatch, Grafana)
+6. **Checkpoint versioning**: Tag checkpoints with git commit SHA
+7. **A/B testing framework**: Compare multiple config runs side-by-side
+
+---
+
+## 17) Post-Mortem: First Smoke Test (October 2025)
 
 **Purpose:** This section documents the first smoke test attempt on Prime Intellect 4×H100 infrastructure, capturing lessons learned for future runs.
 

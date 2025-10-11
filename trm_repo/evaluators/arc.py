@@ -75,9 +75,10 @@ class ARC:
             for k, v in collection.items():
                 if k in self.required_outputs:
                     if k == "q_halt_logits":
-                        q_values = v.to(torch.float64).sigmoid().cpu()
+                        # Detach/clone to avoid inference-mode in-place issues during distributed ops
+                        q_values = v.to(torch.float64).sigmoid().detach().cpu().clone()
                     else:
-                        outputs[k] = v.cpu()
+                        outputs[k] = v.detach().cpu().clone()
                         
         assert q_values is not None
 

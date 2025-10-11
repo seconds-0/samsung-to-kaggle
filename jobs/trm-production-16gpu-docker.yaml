@@ -38,8 +38,17 @@ spec:
         gpu.nvidia.com/class: H200
       containers:
       - name: trm-trainer
-        image: ghcr.io/seconds-0/trm-train:latest
+        image: alexthuth/trm-arc2@sha256:479572c88253e26317df744b80c13794fe966af6d43b25d7101f75369ec2873b
         imagePullPolicy: IfNotPresent
+        volumeMounts:
+        - name: trm-shared
+          mountPath: /workspace/data
+          subPath: data
+        - name: trm-shared
+          mountPath: /workspace/checkpoints
+          subPath: checkpoints
+        - name: dshm
+          mountPath: /dev/shm
         ports:
           - containerPort: 29500
             name: rendezvous
@@ -48,6 +57,23 @@ spec:
           value: "1"
         - name: NCCL_DEBUG
           value: WARN
+        - name: OMP_NUM_THREADS
+          value: "1"
+        - name: PYTORCH_CUDA_ALLOC_CONF
+          value: expandable_segments:True
+        - name: WANDB_MODE
+          value: online
+        - name: WANDB_DISABLED
+          value: ""
+        - name: WANDB_PROJECT
+          value: trm-arc2
+        - name: WANDB_ENTITY
+          value: seconds-0-domus-magna-inc
+        - name: WANDB_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: wandb-api-key
+              key: token
         - name: RDZV_ID
           value: trm-production-16gpu-prebuilt
         command: ["bash", "-lc"]
@@ -58,18 +84,23 @@ spec:
             nvidia-smi --query-gpu=name,memory.total --format=csv
 
             echo "=== Build dataset ==="
-            python -m trm_repo.dataset.build_arc_dataset \
-              --input-file-prefix trm_repo/kaggle/combined/arc-agi \
-              --output-dir /workspace/data/arc2concept-aug-1000 \
-              --subsets training2 evaluation2 concept \
-              --test-set-name evaluation2
+            if [ ! -f /workspace/data/arc2concept-aug-1000/train/dataset.json ]; then
+              cd /workspace/trm/trm_repo
+              python -m dataset.build_arc_dataset \
+                --input-file-prefix kaggle/combined/arc-agi \
+                --output-dir /workspace/data/arc2concept-aug-1000 \
+                --subsets training2 evaluation2 concept \
+                --test-set-name evaluation2
+            else
+              echo "Dataset already present; skipping build."
+            fi
 
             test "$(find /workspace/data/arc2concept-aug-1000 -name dataset.json | wc -l)" = 2
 
             echo "=== Start training (MASTER) ==="
-            export WANDB_MODE=disabled
-            export WANDB_DISABLED=true
             export DISABLE_COMPILE=1
+            # Hotfix: avoid PyTorch inference_mode restriction during distributed gather in evaluator
+            sed -i 's/with torch.inference_mode():/with torch.no_grad():/' /workspace/trm/trm_repo/pretrain.py || true
             POD_IP=$(hostname -i)
             torchrun \
               --nnodes=2 \
@@ -80,12 +111,15 @@ spec:
               trm_repo/pretrain.py \
               arch=trm \
               data_paths='[/workspace/data/arc2concept-aug-1000]' \
-              arch.L_layers=2 arch.H_cycles=3 arch.L_cycles=6 \
-              global_batch_size=1536 \
+              +project_name=trm-arc2 \
+              eval_interval=800 \
+              arch.L_layers=2 arch.H_cycles=3 arch.L_cycles=4 \
+              global_batch_size=768 \
               +run_name=production_16gpu_prebuilt \
               ema=True \
-              +checkpoint_path=/workspace/checkpoints/production \
-              2>&1 | tee /workspace/training.log
+              +checkpoint_path=/workspace/checkpoints/production_v2_corrected \
+              checkpoint_every_eval=True \
+              2>&1 | tee /workspace/checkpoints/production_v2_corrected/training.log
         resources:
           requests:
             nvidia.com/gpu: 8
@@ -95,6 +129,14 @@ spec:
             nvidia.com/gpu: 8
             cpu: "32"
             memory: 256Gi
+      volumes:
+      - name: trm-shared
+        persistentVolumeClaim:
+          claimName: trm-shared-pvc
+      - name: dshm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 8Gi
 ---
 apiVersion: batch/v1
 kind: Job
@@ -123,13 +165,39 @@ spec:
         command: ["python", "-c", "import socket,time,sys; host='trm-production-master-docker'; port=29500; print(f'Waiting for {host}:{port}...');\nfor i in range(1800):\n    try:\n        s=socket.create_connection((host, port), timeout=2); s.close(); print('Master reachable'); sys.exit(0)\n    except Exception:\n        time.sleep(1)\nprint('Timeout waiting for master'); sys.exit(1)"]
       containers:
       - name: trm-trainer
-        image: ghcr.io/seconds-0/trm-train:latest
+        image: alexthuth/trm-arc2@sha256:479572c88253e26317df744b80c13794fe966af6d43b25d7101f75369ec2873b
         imagePullPolicy: IfNotPresent
+        volumeMounts:
+        - name: trm-shared
+          mountPath: /workspace/data
+          subPath: data
+        - name: trm-shared
+          mountPath: /workspace/checkpoints
+          subPath: checkpoints
+        - name: dshm
+          mountPath: /dev/shm
         env:
         - name: NCCL_ASYNC_ERROR_HANDLING
           value: "1"
         - name: NCCL_DEBUG
           value: WARN
+        - name: OMP_NUM_THREADS
+          value: "1"
+        - name: PYTORCH_CUDA_ALLOC_CONF
+          value: expandable_segments:True
+        - name: WANDB_MODE
+          value: online
+        - name: WANDB_DISABLED
+          value: ""
+        - name: WANDB_PROJECT
+          value: trm-arc2
+        - name: WANDB_ENTITY
+          value: seconds-0-domus-magna-inc
+        - name: WANDB_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: wandb-api-key
+              key: token
         - name: RDZV_ID
           value: trm-production-16gpu-prebuilt
         command: ["bash", "-lc"]
@@ -139,19 +207,18 @@ spec:
             echo "=== TRM Production (WORKER, prebuilt image) ==="
             nvidia-smi --query-gpu=name,memory.total --format=csv
 
-            echo "=== Build dataset ==="
-            python -m trm_repo.dataset.build_arc_dataset \
-              --input-file-prefix trm_repo/kaggle/combined/arc-agi \
-              --output-dir /workspace/data/arc2concept-aug-1000 \
-              --subsets training2 evaluation2 concept \
-              --test-set-name evaluation2
-
+            echo "=== Wait for dataset ==="
+            for i in $(seq 1 600); do
+              FILES=$(find /workspace/data/arc2concept-aug-1000 -name dataset.json | wc -l || true)
+              if [ "$FILES" = "2" ]; then echo "Dataset ready"; break; fi
+              echo "Waiting for dataset..."; sleep 10;
+            done
             test "$(find /workspace/data/arc2concept-aug-1000 -name dataset.json | wc -l)" = 2
 
             echo "=== Start training (WORKER) ==="
-            export WANDB_MODE=disabled
-            export WANDB_DISABLED=true
             export DISABLE_COMPILE=1
+            # Hotfix: avoid PyTorch inference_mode restriction during distributed gather in evaluator
+            sed -i 's/with torch.inference_mode():/with torch.no_grad():/' /workspace/trm/trm_repo/pretrain.py || true
             torchrun \
               --nnodes=2 \
               --nproc-per-node=8 \
@@ -161,12 +228,15 @@ spec:
               trm_repo/pretrain.py \
               arch=trm \
               data_paths='[/workspace/data/arc2concept-aug-1000]' \
-              arch.L_layers=2 arch.H_cycles=3 arch.L_cycles=6 \
-              global_batch_size=1536 \
+              +project_name=trm-arc2 \
+              eval_interval=800 \
+              arch.L_layers=2 arch.H_cycles=3 arch.L_cycles=4 \
+              global_batch_size=768 \
               +run_name=production_16gpu_prebuilt \
               ema=True \
-              +checkpoint_path=/workspace/checkpoints/production \
-              2>&1 | tee /workspace/training.log
+              +checkpoint_path=/workspace/checkpoints/production_v2_corrected \
+              checkpoint_every_eval=True \
+              2>&1 | tee /workspace/checkpoints/production_v2_corrected/training.log
         resources:
           requests:
             nvidia.com/gpu: 8
@@ -176,4 +246,11 @@ spec:
             nvidia.com/gpu: 8
             cpu: "32"
             memory: 256Gi
-
+      volumes:
+      - name: trm-shared
+        persistentVolumeClaim:
+          claimName: trm-shared-pvc
+      - name: dshm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 8Gi

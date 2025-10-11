@@ -36,10 +36,18 @@ spec:
       restartPolicy: Never
       nodeSelector:
         gpu.nvidia.com/class: H200
+      volumes:
+      - name: dshm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 8Gi
       containers:
       - name: trm-trainer
-        image: ghcr.io/seconds-0/trm-train:latest
+        image: alexthuth/trm-arc2:latest
         imagePullPolicy: IfNotPresent
+        volumeMounts:
+        - name: dshm
+          mountPath: /dev/shm
         ports:
           - containerPort: 29500
             name: rendezvous
@@ -48,6 +56,17 @@ spec:
           value: "1"
         - name: NCCL_DEBUG
           value: WARN
+        - name: WANDB_MODE
+          value: online
+        - name: WANDB_DISABLED
+          value: ""
+        - name: WANDB_PROJECT
+          value: trm-arc2
+        - name: WANDB_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: wandb-api-key
+              key: token
         - name: RDZV_ID
           value: trm-smoke-test-prebuilt
         command: ["bash", "-lc"]
@@ -58,8 +77,9 @@ spec:
             nvidia-smi --query-gpu=name,memory.total --format=csv
 
             echo "=== Build dataset ==="
-            python -m trm_repo.dataset.build_arc_dataset \
-              --input-file-prefix trm_repo/kaggle/combined/arc-agi \
+            cd /workspace/trm/trm_repo
+            python -m dataset.build_arc_dataset \
+              --input-file-prefix kaggle/combined/arc-agi \
               --output-dir /workspace/data/arc2concept-aug-1000 \
               --subsets training2 evaluation2 concept \
               --test-set-name evaluation2
@@ -67,8 +87,8 @@ spec:
             test "$(find /workspace/data/arc2concept-aug-1000 -name dataset.json | wc -l)" = 2
 
             echo "=== Start training (MASTER) ==="
-            export WANDB_DISABLED=true
             export DISABLE_COMPILE=1
+            cd /workspace/trm
             POD_IP=$(hostname -i)
             torchrun \
               --nnodes=2 \
@@ -79,6 +99,8 @@ spec:
               trm_repo/pretrain.py \
               arch=trm \
               data_paths='[/workspace/data/arc2concept-aug-1000]' \
+              +project_name=trm-arc2 \
+              epochs=1 eval_interval=1 checkpoint_every_eval=True \
               arch.L_layers=2 arch.H_cycles=3 arch.L_cycles=6 \
               global_batch_size=1536 \
               +run_name=smoke_16gpu_coreweave_prebuilt \
@@ -116,19 +138,38 @@ spec:
       restartPolicy: Never
       nodeSelector:
         gpu.nvidia.com/class: H200
+      volumes:
+      - name: dshm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 8Gi
       initContainers:
       - name: wait-for-master
         image: python:3.11-slim
         command: ["python", "-c", "import socket,time,sys; host='trm-smoke-master-docker'; port=29500; print(f'Waiting for {host}:{port}...');\nfor i in range(600):\n    try:\n        s=socket.create_connection((host, port), timeout=2); s.close(); print('Master reachable'); sys.exit(0)\n    except Exception:\n        time.sleep(1)\nprint('Timeout waiting for master'); sys.exit(1)"]
       containers:
       - name: trm-trainer
-        image: ghcr.io/seconds-0/trm-train:latest
+        image: alexthuth/trm-arc2:latest
         imagePullPolicy: IfNotPresent
+        volumeMounts:
+        - name: dshm
+          mountPath: /dev/shm
         env:
         - name: NCCL_ASYNC_ERROR_HANDLING
           value: "1"
         - name: NCCL_DEBUG
           value: WARN
+        - name: WANDB_MODE
+          value: online
+        - name: WANDB_DISABLED
+          value: ""
+        - name: WANDB_PROJECT
+          value: trm-arc2
+        - name: WANDB_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: wandb-api-key
+              key: token
         - name: RDZV_ID
           value: trm-smoke-test-prebuilt
         command: ["bash", "-lc"]
@@ -139,8 +180,9 @@ spec:
             nvidia-smi --query-gpu=name,memory.total --format=csv
 
             echo "=== Build dataset ==="
-            python -m trm_repo.dataset.build_arc_dataset \
-              --input-file-prefix trm_repo/kaggle/combined/arc-agi \
+            cd /workspace/trm/trm_repo
+            python -m dataset.build_arc_dataset \
+              --input-file-prefix kaggle/combined/arc-agi \
               --output-dir /workspace/data/arc2concept-aug-1000 \
               --subsets training2 evaluation2 concept \
               --test-set-name evaluation2
@@ -148,8 +190,8 @@ spec:
             test "$(find /workspace/data/arc2concept-aug-1000 -name dataset.json | wc -l)" = 2
 
             echo "=== Start training (WORKER) ==="
-            export WANDB_DISABLED=true
             export DISABLE_COMPILE=1
+            cd /workspace/trm
             torchrun \
               --nnodes=2 \
               --nproc-per-node=8 \
@@ -159,6 +201,8 @@ spec:
               trm_repo/pretrain.py \
               arch=trm \
               data_paths='[/workspace/data/arc2concept-aug-1000]' \
+              +project_name=trm-arc2 \
+              epochs=1 eval_interval=1 checkpoint_every_eval=True \
               arch.L_layers=2 arch.H_cycles=3 arch.L_cycles=6 \
               global_batch_size=1536 \
               +run_name=smoke_16gpu_coreweave_prebuilt \
@@ -174,4 +218,3 @@ spec:
             nvidia.com/gpu: 8
             cpu: "32"
             memory: 256Gi
-

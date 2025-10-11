@@ -1,0 +1,74 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: trm-smoke-2gpu-10puzzles
+  namespace: default
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 900  # 15 min max runtime
+  ttlSecondsAfterFinished: 1200
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: trm-trainer
+        image: pytorch/pytorch:2.4.0-cuda12.1-cudnn9-devel
+        imagePullPolicy: IfNotPresent
+        command: ["bash", "-lc"]
+        args:
+          - |
+            set -euo pipefail
+            echo "=== TRM 2-GPU Tiny Smoke (10 puzzles) ==="
+            nvidia-smi --query-gpu=name,memory.total --format=csv || true
+
+            echo "=== Install deps (minimal) ==="
+            apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+            python -m pip install -U pip wheel 'setuptools<70.0.0'
+            # Runtime libs only (torch comes with base image)
+            pip install einops tqdm coolname pydantic argdantic omegaconf hydra-core packaging numba triton wandb pyyaml
+
+            echo "=== Clone repo (shallow) ==="
+            mkdir -p /workspace && cd /workspace
+            if [ ! -d trm ]; then
+              git clone --depth 1 https://github.com/seconds-0/samsung-to-kaggle.git trm
+            fi
+
+            echo "=== Build tiny dataset (10 puzzles, no aug) ==="
+            cd /workspace/trm/trm_repo
+            python -m dataset.build_arc_dataset \
+              --input-file-prefix kaggle/combined/arc-agi \
+              --output-dir /workspace/data/arc2-10puzzles \
+              --subsets training2 evaluation2 concept \
+              --test-set-name evaluation2 \
+              --max-puzzles 10 \
+              --num-aug 0
+
+            FILES=$(find /workspace/data/arc2-10puzzles -name dataset.json | wc -l)
+            echo "dataset.json files: $FILES (expect 2)"; test "$FILES" = 2
+
+            echo "=== 2-GPU tiny training run (<=5 min) ==="
+            export WANDB_DISABLED=true
+            export DISABLE_COMPILE=1
+            cd /workspace/trm
+            torchrun --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=localhost:0 trm_repo/pretrain.py \
+              arch=trm \
+              data_paths='[/workspace/data/arc2-10puzzles]' \
+              epochs=1 eval_interval=1 \
+              global_batch_size=64 \
+              lr=1e-3 lr_min_ratio=0.1 lr_warmup_steps=10 \
+              weight_decay=0.01 beta1=0.9 beta2=0.95 \
+              puzzle_emb_lr=1e-3 puzzle_emb_weight_decay=0.0 \
+              arch.hidden_size=64 arch.num_heads=4 \
+              arch.L_layers=1 arch.H_cycles=1 arch.L_cycles=1 \
+              arch.puzzle_emb_ndim=0 arch.puzzle_emb_len=0 arch.forward_dtype=float32 \
+              +run_name=smoke_2gpu_10puzzles
+        resources:
+          requests:
+            nvidia.com/gpu: 2
+            cpu: "16"
+            memory: 64Gi
+          limits:
+            nvidia.com/gpu: 2
+            cpu: "16"
+            memory: 64Gi
+

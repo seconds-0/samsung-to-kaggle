@@ -72,3 +72,6 @@ kaggle.json
 
 # Training artifacts
 trm_repo/checkpoints/
+/checkpoints/
+kaggle_trm_weights/weights/*.pt
+/logs/

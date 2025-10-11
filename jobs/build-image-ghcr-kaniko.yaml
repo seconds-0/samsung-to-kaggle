@@ -1,0 +1,41 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: build-trm-image-kaniko
+  namespace: default
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 1200
+  template:
+    spec:
+      restartPolicy: Never
+      serviceAccountName: default
+      containers:
+      - name: kaniko
+        image: gcr.io/kaniko-project/executor:v1.23.2
+        args:
+          # Build context direct from Git (public repo)
+          - "--context=git://github.com/domus-magna/samsung-to-kaggle.git#master"
+          - "--dockerfile=Dockerfile"
+          - "--destination=ghcr.io/domus-magna/trm-train:latest"
+          - "--destination=ghcr.io/domus-magna/trm-train:master"
+          - "--cache=true"
+          - "--cache-ttl=48h"
+          - "--snapshotMode=redo"
+          - "--verbosity=info"
+        env:
+          - name: DOCKER_CONFIG
+            value: /kaniko/.docker
+        volumeMounts:
+          - name: docker-config
+            mountPath: /kaniko/.docker
+      volumes:
+        - name: docker-config
+          secret:
+            secretName: ghcr-creds
+            items:
+              - key: .dockerconfigjson
+                path: config.json
+      nodeSelector:
+        kubernetes.io/arch: amd64

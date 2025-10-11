@@ -4,8 +4,9 @@
 - `trm_repo/`: Upstream TRM training code (Hydra configs under `config/`, datasets under `dataset/`, models under `models/`). Treat as vendor; avoid broad refactors.
 - `kaggle_trm_code/`: Offline inference dataset for Kaggle (`infer_trm_arc.py`, baseline `infer_arc.py`, minimal vendor TRM in `trm_vendor/`).
 - `kaggle_kernel_trm/`: Kaggle kernel entry (`trm_arc2_infer.py`) and metadata.
-- `scripts/`: Helper scripts (`train_trm_arc2.sh`, `package_kaggle_weights.sh`).
+- `scripts/`: Helper scripts (`train_trm_arc2.sh`, `package_kaggle_weights.sh`, `monitor_dashboard.py`, `monitor_web.py`).
 - `docs/`: How‑to guides (`full-training-guide.md`, `trm-replication.md`).
+  - Note: Keep `docs/trm-arc2-implementation.md` (WIP paper) up to date. Whenever there is meaningful progress (checkpoints, evaluation, timing, configuration changes), append entries to its Results section with W&B links, hashes, and timing.
 
 ## Build, Test, and Development Commands
 - Build ARC‑AGI‑2 data:
@@ -18,6 +19,11 @@
   - `bash scripts/package_kaggle_weights.sh checkpoints/.../step_N kaggle_trm_weights`
 - Local TRM inference:
   - `python kaggle_trm_code/infer_trm_arc.py data/arc2concept-aug-1000/test_puzzles.json kaggle_trm_weights/weights submission.json`
+- Monitor training (terminal dashboard):
+  - `python3 scripts/monitor_dashboard.py` (curses UI with live GPU/CPU metrics, color-coded utilization bars)
+- Monitor training (web dashboard):
+  - `python3 scripts/monitor_web.py --serve --port 8000` (browser UI at http://localhost:8000/trm_dashboard.html)
+  - Both tools use read-only kubectl commands; update `MASTER_POD` and `WORKER_POD` variables if pod names change
 
 ## Coding Style & Naming Conventions
 - Python (4‑space indent, type hints encouraged). Keep changes minimal and focused.
@@ -38,6 +44,13 @@
 - Minimal env:
   - Disable compile: `DISABLE_COMPILE=1` for smoke tests.
   - WANDB off unless needed: `WANDB_DISABLED=true`.
+
+### Documentation Maintenance
+
+- After any meaningful progress, update `docs/trm-arc2-implementation.md` Results with:
+  - Run identifiers (W&B URL, run name), checkpoint paths and SHA256
+  - Evaluator outputs (submission.json path + hash)
+  - Timing/throughput and significant configuration adjustments
 
 ### Smoke Test Sequence (≈5 min each)
 

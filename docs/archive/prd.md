@@ -347,4 +347,5 @@ Appendix — Why this should work
 - Rules fit (Notebook‑only, no internet, ≤12h, L4x4, submission.json, two attempts) come directly from the ARC Prize Guide and Kaggle’s evaluation docs.  [ARC Prize]
 - Format fit: Example JSON and ordering guarantees are documented; Kaggle’s Data tab provides a sample to validate structure.  [ARC Prize]
 - API fit: Dataset/kernel metadata fields, CLI init|create|version|push|status|output, are documented on Kaggle’s API wiki.  [GitHub]
-- TRM fit: Small (~7M) model with reported scores; we ship only inference code + weights in offline datasets.  [arXiv]
+- TRM fit: Small (~7M) model with reported scores; we ship only inference code + weights in offline datasets.  [arXiv
+]
